@@ -98,6 +98,8 @@ pub struct TransferTask {
     pub drive_file_id: Option<String>,
     pub state: TransferState,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub delete_after_upload: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -120,6 +122,23 @@ pub struct TransferProgressEvent {
 pub struct ScanProgressEvent {
     pub scanned: usize,
     pub folder: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanBatchEvent {
+    pub scan_id: String,
+    pub items: Vec<MediaItem>,
+    pub scanned: usize,
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhoneMediaDeletedEvent {
+    pub device_serial: String,
+    pub device_path: String,
+    pub task_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +199,10 @@ pub struct UpdateInfo {
     pub latest_version: String,
     pub update_available: bool,
     pub release_url: String,
+    #[serde(default)]
+    pub portable_url: Option<String>,
+    #[serde(default)]
+    pub portable_name: Option<String>,
     pub installer_url: Option<String>,
     pub installer_name: Option<String>,
     pub checksum_url: Option<String>,
@@ -263,6 +286,7 @@ mod tests {
             drive_file_id: None,
             state: TransferState::Uploading,
             error_message: None,
+            delete_after_upload: true,
             created_at: 1_760_000_001,
             updated_at: 1_760_000_002,
         };
@@ -279,6 +303,10 @@ mod tests {
         assert!(task_obj.contains_key("bytesUploaded"));
         assert!(task_obj.contains_key("driveFileId"));
         assert!(task_obj.contains_key("errorMessage"));
+        assert_eq!(
+            task_obj.get("deleteAfterUpload").and_then(|v| v.as_bool()),
+            Some(true)
+        );
         assert!(task_obj.contains_key("createdAt"));
         assert!(task_obj.contains_key("updatedAt"));
         assert_eq!(task_obj.get("state").and_then(|v| v.as_str()), Some("uploading"));
@@ -326,6 +354,8 @@ mod tests {
             latest_version: "0.2.0".to_string(),
             update_available: true,
             release_url: "https://github.com/jherobred/CableDrive/releases/tag/v0.2.0".to_string(),
+            portable_url: Some("https://example.com/CableDrive-0.2.0-portable.exe".to_string()),
+            portable_name: Some("CableDrive-0.2.0-portable.exe".to_string()),
             installer_url: Some("https://example.com/CableDrive_0.2.0_x64-setup.exe".to_string()),
             installer_name: Some("CableDrive_0.2.0_x64-setup.exe".to_string()),
             checksum_url: Some("https://example.com/SHA256SUMS.txt".to_string()),
@@ -337,6 +367,8 @@ mod tests {
         assert!(update_obj.contains_key("latestVersion"));
         assert!(update_obj.contains_key("updateAvailable"));
         assert!(update_obj.contains_key("releaseUrl"));
+        assert!(update_obj.contains_key("portableUrl"));
+        assert!(update_obj.contains_key("portableName"));
         assert!(update_obj.contains_key("installerUrl"));
         assert!(update_obj.contains_key("installerName"));
         assert!(update_obj.contains_key("checksumUrl"));
@@ -344,6 +376,46 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<UpdateInfo>(update_json).expect("deserialize UpdateInfo"),
             update_info
+        );
+
+        let scan_batch = ScanBatchEvent {
+            scan_id: "scan-1".to_string(),
+            items: vec![media],
+            scanned: 1,
+            folder: "Camera".to_string(),
+        };
+        let scan_batch_json =
+            serde_json::to_value(&scan_batch).expect("serialize ScanBatchEvent");
+        let scan_batch_obj = scan_batch_json
+            .as_object()
+            .expect("ScanBatchEvent JSON object");
+        assert!(scan_batch_obj.contains_key("scanId"));
+        assert!(scan_batch_obj.contains_key("items"));
+        assert!(scan_batch_obj.contains_key("scanned"));
+        assert!(scan_batch_obj.contains_key("folder"));
+        assert_eq!(
+            serde_json::from_value::<ScanBatchEvent>(scan_batch_json)
+                .expect("deserialize ScanBatchEvent"),
+            scan_batch
+        );
+
+        let deleted_event = PhoneMediaDeletedEvent {
+            device_serial: "R5CR123ABC".to_string(),
+            device_path: "/sdcard/DCIM/Camera/clip.mp4".to_string(),
+            task_id: "task-1".to_string(),
+        };
+        let deleted_json =
+            serde_json::to_value(&deleted_event).expect("serialize PhoneMediaDeletedEvent");
+        let deleted_obj = deleted_json
+            .as_object()
+            .expect("PhoneMediaDeletedEvent JSON object");
+        assert!(deleted_obj.contains_key("deviceSerial"));
+        assert!(deleted_obj.contains_key("devicePath"));
+        assert!(deleted_obj.contains_key("taskId"));
+        assert_eq!(
+            serde_json::from_value::<PhoneMediaDeletedEvent>(deleted_json)
+                .expect("deserialize PhoneMediaDeletedEvent"),
+            deleted_event
         );
 
         let dl_progress = UpdateDownloadProgress {

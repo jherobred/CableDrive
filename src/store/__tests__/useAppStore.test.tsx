@@ -31,6 +31,7 @@ const mockTask: TransferTask = {
   driveFileId: null,
   state: "queued",
   errorMessage: null,
+  deleteAfterUpload: false,
   createdAt: 1765972800,
   updatedAt: 1765972800,
 };
@@ -145,6 +146,8 @@ describe("useAppStore transfer progress sync", () => {
       latestVersion: "0.1.0",
       updateAvailable: false,
       releaseUrl: "https://github.com/jherobred/CableDrive/releases",
+      portableUrl: null,
+      portableName: null,
       installerUrl: null,
       installerName: null,
       checksumUrl: null,

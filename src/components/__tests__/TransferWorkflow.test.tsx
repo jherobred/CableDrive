@@ -47,6 +47,7 @@ function makeTask(overrides: Partial<TransferTask> = {}): TransferTask {
     driveFileId: null,
     state: "uploading",
     errorMessage: null,
+    deleteAfterUpload: false,
     createdAt: 1765972800,
     updatedAt: 1765972810,
     ...overrides,

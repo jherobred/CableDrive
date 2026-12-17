@@ -60,7 +60,8 @@ impl Database {
                  state TEXT NOT NULL,
                  error_message TEXT,
                  created_at INTEGER NOT NULL,
-                 updated_at INTEGER NOT NULL
+                 updated_at INTEGER NOT NULL,
+                 delete_after_upload INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS idx_transfer_tasks_state ON transfer_tasks(state);
              CREATE INDEX IF NOT EXISTS idx_transfer_tasks_created_at ON transfer_tasks(created_at DESC);
@@ -70,6 +71,24 @@ impl Database {
              );",
         )
         .map_err(|e| format!("failed to initialize sqlite schema: {e}"))?;
+
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(transfer_tasks)")
+            .map_err(|e| format!("failed to inspect transfer_tasks schema: {e}"))?;
+        let col_names: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("failed to read transfer_tasks columns: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to decode transfer_tasks column name: {e}"))?;
+        drop(stmt);
+
+        if !col_names.iter().any(|name| name == "delete_after_upload") {
+            conn.execute(
+                "ALTER TABLE transfer_tasks ADD COLUMN delete_after_upload INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("failed to migrate transfer_tasks.delete_after_upload: {e}"))?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -202,8 +221,8 @@ impl Database {
             "INSERT INTO transfer_tasks (
                  id, device_serial, transport, device_path, filename, mime_type, total_bytes,
                  staged_path, destination_folder_id, destination_name, session_uri, bytes_uploaded,
-                 drive_file_id, state, error_message, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                 drive_file_id, state, error_message, created_at, updated_at, delete_after_upload
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 task.id,
                 task.device_serial,
@@ -222,6 +241,7 @@ impl Database {
                 task.error_message,
                 task.created_at,
                 task.updated_at,
+                bool_to_i64(task.delete_after_upload),
             ],
         )
         .map_err(|e| format!("failed to insert transfer {}: {e}", task.id))?;
@@ -234,7 +254,7 @@ impl Database {
             .prepare(
                 "SELECT id, device_serial, transport, device_path, filename, mime_type, total_bytes,
                         staged_path, destination_folder_id, destination_name, session_uri, bytes_uploaded,
-                        drive_file_id, state, error_message, created_at, updated_at
+                        drive_file_id, state, error_message, created_at, updated_at, delete_after_upload
                  FROM transfer_tasks
                  ORDER BY created_at DESC",
             )
@@ -256,7 +276,7 @@ impl Database {
         conn.query_row(
             "SELECT id, device_serial, transport, device_path, filename, mime_type, total_bytes,
                     staged_path, destination_folder_id, destination_name, session_uri, bytes_uploaded,
-                    drive_file_id, state, error_message, created_at, updated_at
+                    drive_file_id, state, error_message, created_at, updated_at, delete_after_upload
              FROM transfer_tasks
              WHERE id = ?1",
             params![id],
@@ -537,6 +557,7 @@ fn row_to_transfer(row: &Row<'_>) -> rusqlite::Result<TransferTask> {
         drive_file_id: row.get(12)?,
         state: state_from_str(&state_raw, 13)?,
         error_message: row.get(14)?,
+        delete_after_upload: row.get::<_, i64>(17)? != 0,
         created_at: row.get(15)?,
         updated_at: row.get(16)?,
     })
@@ -583,6 +604,7 @@ mod tests {
             drive_file_id: None,
             state,
             error_message: None,
+            delete_after_upload: false,
             created_at,
             updated_at: created_at,
         }
@@ -791,6 +813,86 @@ mod tests {
         assert_eq!(db.get_setting("custom_key").unwrap().as_deref(), Some("custom_val"));
         db.delete_setting("custom_key").unwrap();
         assert_eq!(db.get_setting("custom_key").unwrap(), None);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_delete_after_upload_migration_and_persistence() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "cabledrive-db-migrate-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_file = temp_dir.join("state.db");
+
+        // Create legacy DB without `delete_after_upload` column
+        {
+            let legacy_conn = Connection::open(&db_file).expect("open legacy db");
+            legacy_conn
+                .execute_batch(
+                    "CREATE TABLE transfer_tasks (
+                         id TEXT PRIMARY KEY,
+                         device_serial TEXT NOT NULL,
+                         transport TEXT NOT NULL,
+                         device_path TEXT NOT NULL,
+                         filename TEXT NOT NULL,
+                         mime_type TEXT NOT NULL,
+                         total_bytes INTEGER NOT NULL,
+                         staged_path TEXT,
+                         destination_folder_id TEXT NOT NULL,
+                         destination_name TEXT NOT NULL,
+                         session_uri TEXT,
+                         bytes_uploaded INTEGER NOT NULL DEFAULT 0,
+                         drive_file_id TEXT,
+                         state TEXT NOT NULL,
+                         error_message TEXT,
+                         created_at INTEGER NOT NULL,
+                         updated_at INTEGER NOT NULL
+                     );
+                     INSERT INTO transfer_tasks (
+                         id, device_serial, transport, device_path, filename, mime_type, total_bytes,
+                         staged_path, destination_folder_id, destination_name, session_uri, bytes_uploaded,
+                         drive_file_id, state, error_message, created_at, updated_at
+                     ) VALUES (
+                         'legacy-1', 'SER1', 'adb', '/sdcard/DCIM/old.jpg', 'old.jpg', 'image/jpeg', 1234,
+                         NULL, 'folder-1', 'Camera', NULL, 1234, 'drive-old', 'completed', NULL, 1700000000, 1700000001
+                     );",
+                )
+                .expect("seed legacy schema");
+        }
+
+        // Open with Database::open -> runs idempotent migration
+        let db = Database::open(&db_file).expect("migrate legacy db");
+        let legacy_row = db
+            .get_transfer("legacy-1")
+            .expect("read legacy row")
+            .expect("legacy row exists");
+        assert!(!legacy_row.delete_after_upload);
+
+        // Re-opening again is idempotent
+        drop(db);
+        let db = Database::open(&db_file).expect("re-open migrated db");
+
+        let mut move_task = make_transfer("move-1", TransferState::Queued, 0, None, 1_700_000_010);
+        move_task.delete_after_upload = true;
+        db.insert_transfer(&move_task).expect("insert move task");
+
+        let mut copy_task = make_transfer("copy-1", TransferState::Queued, 0, None, 1_700_000_011);
+        copy_task.delete_after_upload = false;
+        db.insert_transfer(&copy_task).expect("insert copy task");
+
+        let got_move = db.get_transfer("move-1").unwrap().unwrap();
+        assert!(got_move.delete_after_upload);
+        let got_copy = db.get_transfer("copy-1").unwrap().unwrap();
+        assert!(!got_copy.delete_after_upload);
+
+        let listed = db.list_transfers().unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(!listed[0].delete_after_upload); // copy-1 (newest)
+        assert!(listed[1].delete_after_upload); // move-1
+        assert!(!listed[2].delete_after_upload); // legacy-1
 
         drop(db);
         let _ = std::fs::remove_dir_all(&temp_dir);

@@ -72,6 +72,7 @@ export interface TransferTask {
   driveFileId: string | null;
   state: TransferState;
   errorMessage: string | null;
+  deleteAfterUpload: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -90,6 +91,19 @@ export interface TransferProgressEvent {
 export interface ScanProgressEvent {
   scanned: number;
   folder: string;
+}
+
+export interface ScanBatchEvent {
+  scanId: string;
+  items: MediaItem[];
+  scanned: number;
+  folder: string;
+}
+
+export interface PhoneMediaDeletedEvent {
+  deviceSerial: string;
+  devicePath: string;
+  taskId: string;
 }
 
 export interface AuthStatus {
@@ -128,6 +142,8 @@ export interface UpdateInfo {
   latestVersion: string;
   updateAvailable: boolean;
   releaseUrl: string;
+  portableUrl: string | null;
+  portableName: string | null;
   installerUrl: string | null;
   installerName: string | null;
   checksumUrl: string | null;

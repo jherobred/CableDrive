@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::drive::{client, oauth};
 use crate::models::{
-    AppSettings, AuthStatus, Destination, DeviceInfo, MediaItem, ResolvedFolder,
-    ScanProgressEvent, ToolStatus, TransferTask, UpdateInfo,
+    AppSettings, AuthStatus, Destination, DeviceInfo, MediaItem, ResolvedFolder, ScanBatchEvent,
+    ScanProgressEvent, ToolStatus, TransferTask, UpdateDownloadProgress, UpdateInfo,
 };
 use crate::storage;
 use crate::transfer::manager::available_disk_bytes;
@@ -51,10 +51,27 @@ pub async fn scan_device_media(
     app: AppHandle,
     state: State<'_, AppState>,
     device_id: String,
+    scan_id: Option<String>,
 ) -> Result<Vec<MediaItem>, String> {
+    let resolved_scan_id = scan_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
     state
         .device_manager
-        .scan_media(&device_id, |scanned, folder| {
+        .scan_media(&device_id, |batch, scanned, folder| {
+            if !batch.is_empty() {
+                let _ = app.emit(
+                    "scan-batch",
+                    ScanBatchEvent {
+                        scan_id: resolved_scan_id.clone(),
+                        items: batch,
+                        scanned,
+                        folder: folder.to_string(),
+                    },
+                );
+            }
             let _ = app.emit(
                 "scan-progress",
                 ScanProgressEvent {
@@ -280,6 +297,7 @@ pub async fn enqueue_transfers(
     items: Vec<MediaItem>,
     destination_id: String,
     skip_duplicates: bool,
+    delete_after_upload: Option<bool>,
 ) -> Result<Vec<TransferTask>, String> {
     let destination = state
         .db
@@ -287,7 +305,12 @@ pub async fn enqueue_transfers(
         .ok_or_else(|| format!("Destination not found: {destination_id}"))?;
     state
         .transfer_manager
-        .enqueue_batch(items, &destination, skip_duplicates)
+        .enqueue_batch(
+            items,
+            &destination,
+            skip_duplicates,
+            delete_after_upload.unwrap_or(false),
+        )
         .await
 }
 
@@ -397,12 +420,83 @@ pub async fn check_for_update(state: State<'_, AppState>) -> Result<UpdateInfo, 
     .await
 }
 
+async fn apply_in_place_update_impl(
+    app: &AppHandle,
+    state: &AppState,
+    info: &UpdateInfo,
+) -> Result<(), String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate running CableDrive executable: {e}"))?;
+    let last_progress = Arc::new(Mutex::new((0u64, None::<u64>)));
+    let last_progress_cb = Arc::clone(&last_progress);
+    let app_for_progress = app.clone();
+
+    let updated_exe = updater::download_and_apply_in_place_update(
+        &state.http,
+        info,
+        &current_exe,
+        move |progress| {
+            if let Ok(mut guard) = last_progress_cb.lock() {
+                *guard = (progress.downloaded_bytes, progress.total_bytes);
+            }
+            let _ = app_for_progress.emit("update-download-progress", &progress);
+        },
+    )
+    .await?;
+
+    let _ = state.transfer_manager.pause_all().await;
+
+    let (downloaded_bytes, total_bytes) = last_progress
+        .lock()
+        .map(|g| *g)
+        .unwrap_or((0, None));
+    let _ = app.emit(
+        "update-download-progress",
+        UpdateDownloadProgress {
+            downloaded_bytes,
+            total_bytes,
+            status: "restarting".to_string(),
+        },
+    );
+
+    tauri_plugin_single_instance::destroy(app);
+
+    std::process::Command::new(&updated_exe)
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "Failed to relaunch updated CableDrive {}: {e}",
+                updated_exe.display()
+            )
+        })?;
+
+    std::process::exit(0);
+}
+
+#[tauri::command]
+pub async fn apply_in_place_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    info: UpdateInfo,
+) -> Result<(), String> {
+    apply_in_place_update_impl(&app, &state, &info).await
+}
+
 #[tauri::command]
 pub async fn download_and_launch_update(
     app: AppHandle,
     state: State<'_, AppState>,
     info: UpdateInfo,
 ) -> Result<(), String> {
+    if info
+        .portable_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return apply_in_place_update_impl(&app, &state, &info).await;
+    }
+
     let updates_dir = storage::updates_dir(&state.data_dir);
     let app_for_progress = app.clone();
     let installer_path = updater::download_and_verify_installer(

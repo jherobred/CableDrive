@@ -167,6 +167,8 @@ pub fn parse_release_update(current_version: &str, release: &Value) -> Result<Up
             latest_version: clean_current,
             update_available: false,
             release_url,
+            portable_url: None,
+            portable_name: None,
             installer_url: None,
             installer_name: None,
             checksum_url: None,
@@ -188,8 +190,9 @@ pub fn parse_release_update(current_version: &str, release: &Value) -> Result<Up
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let mut portable_asset: Option<(String, String)> = None;
     let mut setup_installer: Option<(String, String)> = None;
-    let mut fallback_installer: Option<(String, String)> = None;
+    let mut other_exes: Vec<(String, String)> = Vec::new();
     let mut checksum_url: Option<String> = None;
 
     if let Some(assets) = release.get("assets").and_then(|v| v.as_array()) {
@@ -222,14 +225,26 @@ pub fn parse_release_update(current_version: &str, release: &Value) -> Result<Up
                     if setup_installer.is_none() {
                         setup_installer = Some((download_url.to_string(), name.to_string()));
                     }
-                } else if fallback_installer.is_none() {
-                    fallback_installer = Some((download_url.to_string(), name.to_string()));
+                } else if lower.contains("portable") {
+                    if portable_asset.is_none() {
+                        portable_asset = Some((download_url.to_string(), name.to_string()));
+                    }
+                } else {
+                    other_exes.push((download_url.to_string(), name.to_string()));
                 }
             }
         }
     }
 
-    let (installer_url, installer_name) = match setup_installer.or(fallback_installer) {
+    if portable_asset.is_none() && other_exes.len() == 1 {
+        portable_asset = other_exes.into_iter().next();
+    }
+
+    let (portable_url, portable_name) = match portable_asset {
+        Some((url, name)) => (Some(url), Some(name)),
+        None => (None, None),
+    };
+    let (installer_url, installer_name) = match setup_installer {
         Some((url, name)) => (Some(url), Some(name)),
         None => (None, None),
     };
@@ -241,6 +256,8 @@ pub fn parse_release_update(current_version: &str, release: &Value) -> Result<Up
         latest_version,
         update_available,
         release_url,
+        portable_url,
+        portable_name,
         installer_url,
         installer_name,
         checksum_url,
@@ -303,6 +320,8 @@ pub async fn check_latest_release(
             latest_version: clean_current,
             update_available: false,
             release_url: GITHUB_RELEASES_PAGE_URL.to_string(),
+            portable_url: None,
+            portable_name: None,
             installer_url: None,
             installer_name: None,
             checksum_url: None,
@@ -360,59 +379,71 @@ fn sanitize_installer_filename(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-pub async fn download_and_verify_installer<F>(
-    http: &reqwest::Client,
-    info: &UpdateInfo,
-    updates_dir: &Path,
-    mut on_progress: F,
-) -> Result<PathBuf, String>
-where
-    F: FnMut(UpdateDownloadProgress),
-{
-    let raw_installer_url = info
-        .installer_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "This release does not include a Windows installer.".to_string())?;
-    let parsed_installer_url = validate_download_url(raw_installer_url)?;
+pub fn old_exe_backup_path(current_exe: &Path) -> PathBuf {
+    let mut os = current_exe.as_os_str().to_os_string();
+    os.push(".old");
+    PathBuf::from(os)
+}
 
-    let raw_name: String = info
-        .installer_name
-        .as_deref()
+/// Removes a leftover `<current_exe>.old` backup created by an earlier in-place update.
+pub fn cleanup_stale_old_exe() {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return;
+    };
+    let backup_path = old_exe_backup_path(&current_exe);
+    if backup_path.exists() {
+        let _ = std::fs::remove_file(&backup_path);
+    }
+}
+
+fn resolve_asset_filename(
+    explicit_name: Option<&str>,
+    parsed_url: &Url,
+    default_name: &str,
+) -> Result<(String, String), String> {
+    let raw_name: String = explicit_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            parsed_installer_url
+            parsed_url
                 .path_segments()
                 .and_then(|mut s| s.next_back())
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         })
-        .unwrap_or_else(|| "CableDrive-Setup.exe".to_string());
+        .unwrap_or_else(|| default_name.to_string());
     let safe_filename = sanitize_installer_filename(&raw_name)?;
+    Ok((raw_name, safe_filename))
+}
 
-    tokio::fs::create_dir_all(updates_dir)
-        .await
-        .map_err(|e| format!("Failed to create updates directory {}: {e}", updates_dir.display()))?;
-
-    let part_path = updates_dir.join(format!("{safe_filename}.part"));
-    let final_path = updates_dir.join(&safe_filename);
-
-    let clean_current = normalize_version(&info.current_version);
+#[allow(clippy::too_many_arguments)]
+async fn download_and_verify_exe_to_path<F>(
+    http: &reqwest::Client,
+    current_version: &str,
+    parsed_url: Url,
+    raw_asset_name: &str,
+    checksum_url: Option<&str>,
+    part_path: &Path,
+    kind_label: &str,
+    on_progress: &mut F,
+) -> Result<(u64, Option<u64>), String>
+where
+    F: FnMut(UpdateDownloadProgress),
+{
+    let clean_current = normalize_version(current_version);
     let user_agent = format!("CableDrive/{clean_current}");
 
     let mut resp = http
-        .get(parsed_installer_url)
+        .get(parsed_url)
         .header(USER_AGENT, &user_agent)
         .send()
         .await
-        .map_err(|e| format!("Failed to download installer: {e}"))?;
+        .map_err(|e| format!("Failed to download {kind_label}: {e}"))?;
 
     if !resp.status().is_success() {
         return Err(format!(
-            "Installer download returned HTTP {}.",
+            "{kind_label} download returned HTTP {}.",
             resp.status().as_u16()
         ));
     }
@@ -424,9 +455,12 @@ where
         status: "downloading".to_string(),
     });
 
-    let mut file = tokio::fs::File::create(&part_path)
-        .await
-        .map_err(|e| format!("Failed to create temp installer {}: {e}", part_path.display()))?;
+    let mut file = tokio::fs::File::create(part_path).await.map_err(|e| {
+        format!(
+            "Failed to create temp {kind_label} file {}: {e}",
+            part_path.display()
+        )
+    })?;
 
     let mut hasher = Sha256::new();
     let mut downloaded_bytes: u64 = 0;
@@ -437,7 +471,7 @@ where
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| format!("Failed while downloading installer: {e}"))?
+            .map_err(|e| format!("Failed while downloading {kind_label}: {e}"))?
         {
             if chunk.is_empty() {
                 continue;
@@ -449,7 +483,7 @@ where
             hasher.update(&chunk);
             file.write_all(&chunk)
                 .await
-                .map_err(|e| format!("Failed to write installer data: {e}"))?;
+                .map_err(|e| format!("Failed to write {kind_label} data: {e}"))?;
             downloaded_bytes += chunk.len() as u64;
 
             let is_complete = total_bytes.is_some_and(|total| downloaded_bytes >= total);
@@ -464,20 +498,22 @@ where
         }
         file.flush()
             .await
-            .map_err(|e| format!("Failed to flush downloaded installer: {e}"))?;
+            .map_err(|e| format!("Failed to flush downloaded {kind_label}: {e}"))?;
         Ok(())
     }
     .await;
 
     drop(file);
     if let Err(err) = stream_res {
-        let _ = tokio::fs::remove_file(&part_path).await;
+        let _ = tokio::fs::remove_file(part_path).await;
         return Err(err);
     }
 
     if header_bytes.len() < 2 || &header_bytes[..2] != b"MZ" {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err("Downloaded installer is not a valid Windows executable (missing MZ header).".to_string());
+        let _ = tokio::fs::remove_file(part_path).await;
+        return Err(format!(
+            "Downloaded {kind_label} is not a valid Windows executable (missing MZ header)."
+        ));
     }
 
     on_progress(UpdateDownloadProgress {
@@ -486,9 +522,7 @@ where
         status: "verifying".to_string(),
     });
 
-    if let Some(raw_checksum_url) = info
-        .checksum_url
-        .as_deref()
+    if let Some(raw_checksum_url) = checksum_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
@@ -513,13 +547,15 @@ where
                 .await
                 .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
 
-            let expected = parse_sha256_for_asset(&sums_text, &raw_name).ok_or_else(|| {
-                format!("SHA256SUMS.txt did not contain a checksum entry for {raw_name}.")
+            let expected = parse_sha256_for_asset(&sums_text, raw_asset_name).ok_or_else(|| {
+                format!(
+                    "SHA256SUMS.txt did not contain a checksum entry for {raw_asset_name}."
+                )
             })?;
             let actual = hex::encode(hasher.finalize());
             if !actual.eq_ignore_ascii_case(&expected) {
                 return Err(format!(
-                    "Installer SHA-256 verification failed (expected {expected}, got {actual})."
+                    "{kind_label} SHA-256 verification failed (expected {expected}, got {actual})."
                 ));
             }
             Ok(())
@@ -527,10 +563,54 @@ where
         .await;
 
         if let Err(err) = checksum_res {
-            let _ = tokio::fs::remove_file(&part_path).await;
+            let _ = tokio::fs::remove_file(part_path).await;
             return Err(err);
         }
     }
+
+    Ok((downloaded_bytes, total_bytes))
+}
+
+pub async fn download_and_verify_installer<F>(
+    http: &reqwest::Client,
+    info: &UpdateInfo,
+    updates_dir: &Path,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(UpdateDownloadProgress),
+{
+    let raw_installer_url = info
+        .installer_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "This release does not include a Windows installer.".to_string())?;
+    let parsed_installer_url = validate_download_url(raw_installer_url)?;
+    let (raw_name, safe_filename) = resolve_asset_filename(
+        info.installer_name.as_deref(),
+        &parsed_installer_url,
+        "CableDrive-Setup.exe",
+    )?;
+
+    tokio::fs::create_dir_all(updates_dir)
+        .await
+        .map_err(|e| format!("Failed to create updates directory {}: {e}", updates_dir.display()))?;
+
+    let part_path = updates_dir.join(format!("{safe_filename}.part"));
+    let final_path = updates_dir.join(&safe_filename);
+
+    let (downloaded_bytes, total_bytes) = download_and_verify_exe_to_path(
+        http,
+        &info.current_version,
+        parsed_installer_url,
+        &raw_name,
+        info.checksum_url.as_deref(),
+        &part_path,
+        "Installer",
+        &mut on_progress,
+    )
+    .await?;
 
     if final_path.exists() {
         let _ = tokio::fs::remove_file(&final_path).await;
@@ -548,6 +628,226 @@ where
     });
 
     Ok(final_path)
+}
+
+fn apply_exe_swap(tmp_path: &Path, current_exe: &Path) -> Result<PathBuf, String> {
+    let backup_path = old_exe_backup_path(current_exe);
+    if backup_path.exists() {
+        let _ = std::fs::remove_file(&backup_path);
+    }
+
+    std::fs::rename(current_exe, &backup_path).map_err(|e| {
+        let _ = std::fs::remove_file(tmp_path);
+        format!(
+            "Failed to stage backup of running executable {}: {e}",
+            current_exe.display()
+        )
+    })?;
+
+    if let Err(err) = std::fs::rename(tmp_path, current_exe) {
+        let _ = std::fs::rename(&backup_path, current_exe);
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(format!(
+            "Failed to place updated executable at {}: {err}",
+            current_exe.display()
+        ));
+    }
+
+    Ok(current_exe.to_path_buf())
+}
+
+#[cfg(windows)]
+fn paths_match_windows(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = resolved.to_string_lossy();
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        stripped.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    !na.is_empty() && na == nb
+}
+
+#[cfg(windows)]
+fn update_uninstall_display_version_at_subkey(subkey: &str, exe_dir: &Path, latest_version: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_READ, KEY_WRITE, REG_SZ, RRF_RT_REG_SZ,
+    };
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an open registry key handle owned by this guard.
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    let subkey_wide = to_wide(subkey);
+    let mut hkey = HKEY::default();
+    // SAFETY: `subkey_wide` is NUL-terminated UTF-16 and `hkey` is a valid out pointer.
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_wide.as_ptr()),
+            0,
+            KEY_READ | KEY_WRITE,
+            &mut hkey,
+        )
+    };
+    if open_res.is_err() {
+        return;
+    }
+    let key_guard = RegKeyGuard(hkey);
+
+    let install_loc_name = to_wide("InstallLocation");
+    let mut byte_len: u32 = 0;
+    // SAFETY: Queries required byte size for `InstallLocation` string value.
+    if unsafe {
+        RegGetValueW(
+            key_guard.0,
+            PCWSTR::null(),
+            PCWSTR(install_loc_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut byte_len),
+        )
+    }
+    .is_err()
+        || byte_len == 0
+    {
+        return;
+    }
+
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    // SAFETY: `buf` holds at least `byte_len` bytes for reading `InstallLocation`.
+    if unsafe {
+        RegGetValueW(
+            key_guard.0,
+            PCWSTR::null(),
+            PCWSTR(install_loc_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut byte_len),
+        )
+    }
+    .is_err()
+    {
+        return;
+    }
+
+    let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let install_location = String::from_utf16_lossy(&buf[..nul_pos]);
+    if install_location.trim().is_empty()
+        || !paths_match_windows(Path::new(install_location.trim()), exe_dir)
+    {
+        return;
+    }
+
+    let clean_version = normalize_version(latest_version);
+    if clean_version.is_empty() {
+        return;
+    }
+    let disp_ver_name = to_wide("DisplayVersion");
+    let value_bytes: Vec<u8> = clean_version
+        .encode_utf16()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    // SAFETY: `disp_ver_name` is NUL-terminated UTF-16 and `value_bytes` is NUL-terminated UTF-16LE `REG_SZ`.
+    let _ = unsafe {
+        RegSetValueExW(
+            key_guard.0,
+            PCWSTR(disp_ver_name.as_ptr()),
+            0,
+            REG_SZ,
+            Some(&value_bytes),
+        )
+    };
+}
+
+fn update_uninstall_display_version(exe_dir: &Path, latest_version: &str) {
+    #[cfg(windows)]
+    {
+        const UNINSTALL_SUBKEY: &str =
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\CableDrive";
+        update_uninstall_display_version_at_subkey(UNINSTALL_SUBKEY, exe_dir, latest_version);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe_dir, latest_version);
+    }
+}
+
+/// Downloads the portable executable, verifies its MZ header and SHA-256 checksum,
+/// atomically swaps the running binary in-place, and refreshes uninstall version metadata if installed there.
+pub async fn download_and_apply_in_place_update<F>(
+    http: &reqwest::Client,
+    info: &UpdateInfo,
+    current_exe: &Path,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(UpdateDownloadProgress),
+{
+    let raw_portable_url = info
+        .portable_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "This release does not include a portable executable for in-place update.".to_string()
+        })?;
+    let parsed_portable_url = validate_download_url(raw_portable_url)?;
+    let (raw_name, _safe_filename) = resolve_asset_filename(
+        info.portable_name.as_deref(),
+        &parsed_portable_url,
+        "CableDrive-portable.exe",
+    )?;
+
+    let exe_dir = current_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Cannot resolve parent directory of executable {}",
+                current_exe.display()
+            )
+        })?;
+
+    let tmp_path = exe_dir.join("CableDrive.update.tmp");
+    let (downloaded_bytes, total_bytes) = download_and_verify_exe_to_path(
+        http,
+        &info.current_version,
+        parsed_portable_url,
+        &raw_name,
+        info.checksum_url.as_deref(),
+        &tmp_path,
+        "Update",
+        &mut on_progress,
+    )
+    .await?;
+
+    on_progress(UpdateDownloadProgress {
+        downloaded_bytes,
+        total_bytes: total_bytes.or(Some(downloaded_bytes)),
+        status: "applying".to_string(),
+    });
+
+    let updated_path = apply_exe_swap(&tmp_path, current_exe)?;
+    update_uninstall_display_version(exe_dir, &info.latest_version);
+
+    Ok(updated_path)
 }
 
 #[cfg(test)]
@@ -793,5 +1093,348 @@ mod tests {
 
         handle_bad.abort();
         let _ = std::fs::remove_dir_all(&temp_bad);
+    }
+
+    #[test]
+    fn test_parse_release_update_extracts_both_portable_and_setup_assets() {
+        let release = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/jherobred/CableDrive/releases/tag/v0.2.0",
+            "body": "Portable + setup release",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "CableDrive-0.2.0-Portable.exe",
+                    "browser_download_url": "https://github.com/jherobred/CableDrive/releases/download/v0.2.0/CableDrive-0.2.0-Portable.exe"
+                },
+                {
+                    "name": "CableDrive-Setup-0.2.0.exe",
+                    "browser_download_url": "https://github.com/jherobred/CableDrive/releases/download/v0.2.0/CableDrive-Setup-0.2.0.exe"
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/jherobred/CableDrive/releases/download/v0.2.0/SHA256SUMS.txt"
+                }
+            ]
+        });
+
+        let parsed = parse_release_update("0.1.2", &release).expect("parse release");
+        assert!(parsed.update_available);
+        assert_eq!(
+            parsed.portable_name.as_deref(),
+            Some("CableDrive-0.2.0-Portable.exe")
+        );
+        assert_eq!(
+            parsed.portable_url.as_deref(),
+            Some("https://github.com/jherobred/CableDrive/releases/download/v0.2.0/CableDrive-0.2.0-Portable.exe")
+        );
+        assert_eq!(
+            parsed.installer_name.as_deref(),
+            Some("CableDrive-Setup-0.2.0.exe")
+        );
+        assert_eq!(
+            parsed.installer_url.as_deref(),
+            Some("https://github.com/jherobred/CableDrive/releases/download/v0.2.0/CableDrive-Setup-0.2.0.exe")
+        );
+
+        // Single non-setup .exe without "portable" in filename falls back to portable_url.
+        let single_exe_release = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "assets": [
+                {
+                    "name": "CableDrive.exe",
+                    "browser_download_url": "https://github.com/jherobred/CableDrive/releases/download/v0.2.0/CableDrive.exe"
+                }
+            ]
+        });
+        let single = parse_release_update("0.1.2", &single_exe_release).expect("single exe release");
+        assert_eq!(single.portable_name.as_deref(), Some("CableDrive.exe"));
+        assert_eq!(
+            single.portable_url.as_deref(),
+            Some("https://github.com/jherobred/CableDrive/releases/download/v0.2.0/CableDrive.exe")
+        );
+        assert_eq!(single.installer_url, None);
+        assert_eq!(single.installer_name, None);
+    }
+
+    async fn spawn_mock_portable_server(
+        portable_bytes: Vec<u8>,
+        sums_body: String,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock portable server");
+        let addr = listener.local_addr().expect("local_addr");
+        let base_url = format!("http://{addr}");
+
+        let portable_bytes = Arc::new(portable_bytes);
+        let sums_body = Arc::new(sums_body);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let portable = Arc::clone(&portable_bytes);
+                let sums = Arc::clone(&sums_body);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    let (status, content_type, body): (&str, &str, Vec<u8>) = match path {
+                        "/download/CableDrive-0.2.0-portable.exe" => (
+                            "200 OK",
+                            "application/octet-stream",
+                            (*portable).clone(),
+                        ),
+                        "/download/SHA256SUMS.txt" => (
+                            "200 OK",
+                            "text/plain",
+                            sums.as_bytes().to_vec(),
+                        ),
+                        _ => ("404 Not Found", "text/plain", b"Not found".to_vec()),
+                    };
+
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        (base_url, handle)
+    }
+
+    #[tokio::test]
+    async fn test_in_place_swap_replaces_target_and_creates_backup_against_mock_server() {
+        let http = reqwest::Client::new();
+        let old_payload = b"MZ\x90\x00OldCableDriveBinary".to_vec();
+        let new_payload = b"MZ\x90\x00NewCableDriveBinaryV020".to_vec();
+        let valid_sha = hex::encode(Sha256::digest(&new_payload));
+        let valid_sums = format!("{valid_sha}  CableDrive-0.2.0-portable.exe\n");
+
+        let (base_ok, handle_ok) =
+            spawn_mock_portable_server(new_payload.clone(), valid_sums).await;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "cabledrive-inplace-ok-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let target_exe = temp_dir.join("target.exe");
+        std::fs::write(&target_exe, &old_payload).expect("write dummy target.exe");
+
+        let info_ok = UpdateInfo {
+            current_version: "0.1.2".to_string(),
+            latest_version: "0.2.0".to_string(),
+            update_available: true,
+            release_url: format!("{base_ok}/releases/tag/v0.2.0"),
+            portable_url: Some(format!("{base_ok}/download/CableDrive-0.2.0-portable.exe")),
+            portable_name: Some("CableDrive-0.2.0-portable.exe".to_string()),
+            installer_url: None,
+            installer_name: None,
+            checksum_url: Some(format!("{base_ok}/download/SHA256SUMS.txt")),
+            release_notes: None,
+        };
+
+        let events: Arc<Mutex<Vec<UpdateDownloadProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let replaced = download_and_apply_in_place_update(&http, &info_ok, &target_exe, move |p| {
+            events_cb.lock().unwrap().push(p);
+        })
+        .await
+        .expect("in-place update should succeed");
+
+        assert_eq!(replaced, target_exe);
+        assert_eq!(std::fs::read(&target_exe).unwrap(), new_payload);
+        let backup_path = old_exe_backup_path(&target_exe);
+        assert!(backup_path.exists());
+        assert_eq!(std::fs::read(&backup_path).unwrap(), old_payload);
+        assert!(!temp_dir.join("CableDrive.update.tmp").exists());
+
+        let statuses: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.status.clone())
+            .collect();
+        assert!(statuses.iter().any(|s| s == "downloading"));
+        assert!(statuses.iter().any(|s| s == "verifying"));
+        assert_eq!(statuses.last().map(String::as_str), Some("applying"));
+
+        handle_ok.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        // Bad SHA-256 refuses before touching target.exe or creating target.exe.old
+        let bad_sums = format!("{}  CableDrive-0.2.0-portable.exe\n", "f".repeat(64));
+        let (base_bad, handle_bad) =
+            spawn_mock_portable_server(new_payload, bad_sums).await;
+
+        let temp_bad = std::env::temp_dir().join(format!(
+            "cabledrive-inplace-bad-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_bad).expect("create bad temp dir");
+        let target_bad = temp_bad.join("target.exe");
+        std::fs::write(&target_bad, &old_payload).expect("write dummy target.exe");
+
+        let info_bad = UpdateInfo {
+            current_version: "0.1.2".to_string(),
+            latest_version: "0.2.0".to_string(),
+            update_available: true,
+            release_url: format!("{base_bad}/releases/tag/v0.2.0"),
+            portable_url: Some(format!("{base_bad}/download/CableDrive-0.2.0-portable.exe")),
+            portable_name: Some("CableDrive-0.2.0-portable.exe".to_string()),
+            installer_url: None,
+            installer_name: None,
+            checksum_url: Some(format!("{base_bad}/download/SHA256SUMS.txt")),
+            release_notes: None,
+        };
+
+        let err = download_and_apply_in_place_update(&http, &info_bad, &target_bad, |_| {})
+            .await
+            .expect_err("bad SHA-256 must fail");
+        assert!(err.contains("verification failed"), "unexpected err: {err}");
+        assert_eq!(std::fs::read(&target_bad).unwrap(), old_payload);
+        assert!(!old_exe_backup_path(&target_bad).exists());
+        assert!(!temp_bad.join("CableDrive.update.tmp").exists());
+
+        // Missing tmp_path during swap triggers rollback of target.exe from target.exe.old
+        let missing_tmp = temp_bad.join("does-not-exist.tmp");
+        let swap_err = apply_exe_swap(&missing_tmp, &target_bad)
+            .expect_err("missing tmp file must fail and roll back");
+        assert!(swap_err.contains("Failed to place updated executable"));
+        assert_eq!(std::fs::read(&target_bad).unwrap(), old_payload);
+        assert!(!old_exe_backup_path(&target_bad).exists());
+
+        handle_bad.abort();
+        let _ = std::fs::remove_dir_all(&temp_bad);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_update_uninstall_display_version_only_when_install_location_matches() {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegGetValueW, RegOpenKeyExW,
+            RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+            REG_SZ, RRF_RT_REG_SZ,
+        };
+
+        fn to_wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(Some(0)).collect()
+        }
+        fn set_sz(hkey: HKEY, name: &str, val: &str) {
+            let n = to_wide(name);
+            let bytes: Vec<u8> = val
+                .encode_utf16()
+                .chain(Some(0))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            unsafe {
+                RegSetValueExW(hkey, PCWSTR(n.as_ptr()), 0, REG_SZ, Some(&bytes))
+                    .ok()
+                    .expect("RegSetValueExW");
+            }
+        }
+        fn get_sz(subkey: &str, name: &str) -> String {
+            let sk = to_wide(subkey);
+            let n = to_wide(name);
+            let mut hkey = HKEY::default();
+            unsafe {
+                RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sk.as_ptr()), 0, KEY_READ, &mut hkey)
+                    .ok()
+                    .expect("RegOpenKeyExW");
+                let mut len = 0u32;
+                RegGetValueW(
+                    hkey,
+                    PCWSTR::null(),
+                    PCWSTR(n.as_ptr()),
+                    RRF_RT_REG_SZ,
+                    None,
+                    None,
+                    Some(&mut len),
+                )
+                .ok()
+                .expect("RegGetValueW size");
+                let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+                RegGetValueW(
+                    hkey,
+                    PCWSTR::null(),
+                    PCWSTR(n.as_ptr()),
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(buf.as_mut_ptr().cast()),
+                    Some(&mut len),
+                )
+                .ok()
+                .expect("RegGetValueW read");
+                let _ = RegCloseKey(hkey);
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                String::from_utf16_lossy(&buf[..end])
+            }
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "cabledrive-reg-dir-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let other_dir = std::env::temp_dir().join(format!(
+            "cabledrive-reg-other-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let subkey = format!(r"Software\CableDrive-UpdaterTest-{}", uuid::Uuid::new_v4());
+        let sk_wide = to_wide(&subkey);
+        let mut hkey = HKEY::default();
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sk_wide.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_READ | KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            )
+            .ok()
+            .expect("RegCreateKeyExW");
+        }
+        set_sz(hkey, "InstallLocation", &temp_dir.to_string_lossy());
+        set_sz(hkey, "DisplayVersion", "0.1.2");
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+
+        // Mismatched directory must NOT update DisplayVersion
+        update_uninstall_display_version_at_subkey(&subkey, &other_dir, "0.2.0");
+        assert_eq!(get_sz(&subkey, "DisplayVersion"), "0.1.2");
+
+        // Matching directory MUST update DisplayVersion
+        update_uninstall_display_version_at_subkey(&subkey, &temp_dir, "0.2.0");
+        assert_eq!(get_sz(&subkey, "DisplayVersion"), "0.2.0");
+
+        unsafe {
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(sk_wide.as_ptr()));
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
     }
 }

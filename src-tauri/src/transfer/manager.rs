@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncRead;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 
-use crate::drive::client::{find_duplicate_in_folder, GOOGLE_API_BASE};
+use crate::drive::client::{find_duplicate_in_folder, verify_uploaded_file, GOOGLE_API_BASE};
 use crate::drive::oauth::{
     ensure_valid_access_token, load_client_config, refresh_access_token,
 };
 use crate::drive::resumable::{ResumableUploader, TransferError, UploadControl};
 use crate::models::{
-    Destination, MediaItem, TransferProgressEvent, TransferState, TransferTask, TransportMode,
+    Destination, MediaItem, PhoneMediaDeletedEvent, TransferProgressEvent, TransferState,
+    TransferTask, TransportMode,
 };
 use crate::storage::db::Database;
 use crate::storage::vault::load_tokens;
@@ -34,6 +35,13 @@ pub trait MediaSource: Send + Sync {
         device_serial: &'a str,
         device_path: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Box<dyn AsyncRead + Unpin + Send>, String>> + Send + 'a>>;
+
+    fn delete_file<'a>(
+        &'a self,
+        device_serial: &'a str,
+        transport: TransportMode,
+        device_path: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 }
 
 pub const STAGING_SAFETY_MARGIN_BYTES: u64 = 1024 * 1024 * 1024;
@@ -108,6 +116,7 @@ pub fn available_disk_bytes(path: &Path) -> Result<u64, String> {
 
 pub type ProgressCallback = Arc<dyn Fn(TransferProgressEvent) + Send + Sync>;
 pub type NotifyCallback = Arc<dyn Fn(String, String) + Send + Sync>;
+pub type MediaDeletedCallback = Arc<dyn Fn(PhoneMediaDeletedEvent) + Send + Sync>;
 type DiskFreeProvider = Arc<dyn Fn(&Path) -> Result<u64, String> + Send + Sync>;
 
 struct TaskEntry {
@@ -248,9 +257,11 @@ pub struct TransferManager {
     semaphore: Mutex<(u8, Arc<Semaphore>)>,
     on_progress: ProgressCallback,
     on_notify: NotifyCallback,
+    on_media_deleted: MediaDeletedCallback,
 }
 
 impl TransferManager {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<Database>,
         tokens_path: PathBuf,
@@ -259,8 +270,9 @@ impl TransferManager {
         http: reqwest::Client,
         on_progress: ProgressCallback,
         on_notify: NotifyCallback,
+        on_media_deleted: MediaDeletedCallback,
     ) -> Arc<Self> {
-        Self::with_drive_base_url(
+        Self::with_options(
             db,
             tokens_path,
             default_staging_dir,
@@ -268,8 +280,10 @@ impl TransferManager {
             http,
             on_progress,
             on_notify,
+            on_media_deleted,
             GOOGLE_API_BASE.to_string(),
             2000,
+            Arc::new(available_disk_bytes),
         )
     }
 
@@ -293,6 +307,7 @@ impl TransferManager {
             http,
             on_progress,
             on_notify,
+            Arc::new(|_| {}),
             drive_base_url,
             backoff_base_ms,
             Arc::new(available_disk_bytes),
@@ -308,6 +323,7 @@ impl TransferManager {
         http: reqwest::Client,
         on_progress: ProgressCallback,
         on_notify: NotifyCallback,
+        on_media_deleted: MediaDeletedCallback,
         drive_base_url: String,
         backoff_base_ms: u64,
         disk_free_fn: DiskFreeProvider,
@@ -331,6 +347,7 @@ impl TransferManager {
             semaphore: Mutex::new((max_conc, Arc::new(Semaphore::new(max_conc as usize)))),
             on_progress,
             on_notify,
+            on_media_deleted,
         })
     }
 
@@ -339,6 +356,7 @@ impl TransferManager {
         items: Vec<MediaItem>,
         destination: &Destination,
         skip_duplicates: bool,
+        delete_after_upload: bool,
     ) -> Result<Vec<TransferTask>, String> {
         if items.is_empty() {
             return Ok(Vec::new());
@@ -371,6 +389,7 @@ impl TransferManager {
                 drive_file_id: None,
                 state: TransferState::Queued,
                 error_message: None,
+                delete_after_upload,
                 created_at: now,
                 updated_at: now,
             };
@@ -851,25 +870,35 @@ impl TransferManager {
             match dup_res {
                 Ok(Some(existing_id)) => {
                     remove_staged_file(staged_path_str.as_deref());
-                    let _ = self.db.update_transfer_progress(
-                        &task.id,
+                    if task.delete_after_upload {
+                        let _ = self.db.update_transfer_progress(
+                            &task.id,
+                            TransferState::Verifying,
+                            task.total_bytes,
+                            None,
+                            None,
+                            Some(&existing_id),
+                            None,
+                        );
+                        self.emit_progress(TransferProgressEvent {
+                            task_id: task.id.clone(),
+                            state: TransferState::Verifying,
+                            bytes_uploaded: task.total_bytes,
+                            total_bytes: task.total_bytes,
+                            speed_bps: 0,
+                            eta_seconds: Some(0),
+                            error_message: None,
+                            drive_file_id: Some(existing_id.clone()),
+                        });
+                    }
+                    self.complete_with_optional_phone_delete(
+                        &task,
                         TransferState::Skipped,
-                        task.total_bytes,
-                        None,
-                        None,
-                        Some(&existing_id),
-                        None,
-                    );
-                    self.emit_progress(TransferProgressEvent {
-                        task_id: task.id.clone(),
-                        state: TransferState::Skipped,
-                        bytes_uploaded: task.total_bytes,
-                        total_bytes: task.total_bytes,
-                        speed_bps: 0,
-                        eta_seconds: Some(0),
-                        error_message: None,
-                        drive_file_id: Some(existing_id),
-                    });
+                        existing_id,
+                        0,
+                        Some(&dup_token),
+                    )
+                    .await;
                     return;
                 }
                 Ok(None) => {}
@@ -1440,25 +1469,15 @@ impl TransferManager {
 
                 remove_staged_file(staged_path_str.as_deref());
 
-                let _ = self.db.update_transfer_progress(
-                    &task.id,
+                let latest_token = last_token.lock().ok().map(|t| t.clone());
+                self.complete_with_optional_phone_delete(
+                    &task,
                     TransferState::Completed,
-                    task.total_bytes,
-                    None,
-                    None,
-                    Some(&drive_file_id),
-                    None,
-                );
-                self.emit_progress(TransferProgressEvent {
-                    task_id: task.id.clone(),
-                    state: TransferState::Completed,
-                    bytes_uploaded: task.total_bytes,
-                    total_bytes: task.total_bytes,
-                    speed_bps: final_speed,
-                    eta_seconds: Some(0),
-                    error_message: None,
-                    drive_file_id: Some(drive_file_id),
-                });
+                    drive_file_id,
+                    final_speed,
+                    latest_token.as_deref(),
+                )
+                .await;
 
                 let remaining_active = self.remaining_controls_excluding(&task.id);
                 if remaining_active == 0 {
@@ -1570,6 +1589,137 @@ impl TransferManager {
                 }
             }
         }
+    }
+
+    async fn verify_drive_file_with_refresh(
+        &self,
+        drive_file_id: &str,
+        expected_size: u64,
+        token_hint: Option<&str>,
+    ) -> Result<bool, String> {
+        let mut token = match token_hint {
+            Some(tok) if !tok.is_empty() => tok.to_string(),
+            _ => self.resolve_access_token(false, None).await?,
+        };
+
+        match verify_uploaded_file(
+            &self.http,
+            &self.drive_base_url,
+            &token,
+            drive_file_id,
+            expected_size,
+        )
+        .await
+        {
+            Ok(ok) => Ok(ok),
+            Err(err) if err.contains("authentication expired") => {
+                let refreshed = self.resolve_access_token(true, Some(&token)).await?;
+                if refreshed != token {
+                    token = refreshed;
+                    verify_uploaded_file(
+                        &self.http,
+                        &self.drive_base_url,
+                        &token,
+                        drive_file_id,
+                        expected_size,
+                    )
+                    .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn complete_with_optional_phone_delete(
+        &self,
+        task: &TransferTask,
+        final_state: TransferState,
+        drive_file_id: String,
+        final_speed: u64,
+        token_hint: Option<&str>,
+    ) {
+        let mut info_error: Option<String> = None;
+
+        if task.delete_after_upload {
+            match self
+                .verify_drive_file_with_refresh(&drive_file_id, task.total_bytes, token_hint)
+                .await
+            {
+                Ok(true) => {
+                    match self
+                        .media_source
+                        .delete_file(&task.device_serial, task.transport, &task.device_path)
+                        .await
+                    {
+                        Ok(()) => {
+                            let _ = self.db.update_transfer_progress(
+                                &task.id,
+                                final_state,
+                                task.total_bytes,
+                                None,
+                                None,
+                                Some(&drive_file_id),
+                                None,
+                            );
+                            self.emit_progress(TransferProgressEvent {
+                                task_id: task.id.clone(),
+                                state: final_state,
+                                bytes_uploaded: task.total_bytes,
+                                total_bytes: task.total_bytes,
+                                speed_bps: final_speed,
+                                eta_seconds: Some(0),
+                                error_message: None,
+                                drive_file_id: Some(drive_file_id),
+                            });
+                            (self.on_media_deleted)(PhoneMediaDeletedEvent {
+                                device_serial: task.device_serial.clone(),
+                                device_path: task.device_path.clone(),
+                                task_id: task.id.clone(),
+                            });
+                            return;
+                        }
+                        Err(del_err) => {
+                            info_error = Some(format!(
+                                "Uploaded to Drive, but could not remove from phone: {del_err}"
+                            ));
+                        }
+                    }
+                }
+                Ok(false) => {
+                    info_error = Some(
+                        "Uploaded to Drive, but Drive verification failed (file missing, trashed, or size mismatch); phone copy was kept."
+                            .to_string(),
+                    );
+                }
+                Err(ver_err) => {
+                    info_error = Some(format!(
+                        "Uploaded to Drive, but could not verify Drive copy before deleting from phone: {ver_err}"
+                    ));
+                }
+            }
+        }
+
+        let _ = self.db.update_transfer_progress(
+            &task.id,
+            final_state,
+            task.total_bytes,
+            None,
+            None,
+            Some(&drive_file_id),
+            info_error.as_deref(),
+        );
+        self.emit_progress(TransferProgressEvent {
+            task_id: task.id.clone(),
+            state: final_state,
+            bytes_uploaded: task.total_bytes,
+            total_bytes: task.total_bytes,
+            speed_bps: final_speed,
+            eta_seconds: Some(0),
+            error_message: info_error,
+            drive_file_id: Some(drive_file_id),
+        });
     }
 
     async fn resolve_access_token(
@@ -1768,6 +1918,8 @@ mod tests {
     struct MockMediaSource {
         pull_calls: AtomicUsize,
         stream_calls: AtomicUsize,
+        delete_calls: AtomicUsize,
+        deleted_paths: Mutex<Vec<String>>,
         payload: Vec<u8>,
     }
 
@@ -1776,6 +1928,8 @@ mod tests {
             Self {
                 pull_calls: AtomicUsize::new(0),
                 stream_calls: AtomicUsize::new(0),
+                delete_calls: AtomicUsize::new(0),
+                deleted_paths: Mutex::new(Vec::new()),
                 payload,
             }
         }
@@ -1810,6 +1964,20 @@ mod tests {
                 let reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(std::io::Cursor::new(data));
                 Ok(reader)
             })
+        }
+
+        fn delete_file<'a>(
+            &'a self,
+            _device_serial: &'a str,
+            _transport: TransportMode,
+            device_path: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.delete_calls.fetch_add(1, Ordering::SeqCst);
+            self.deleted_paths
+                .lock()
+                .unwrap()
+                .push(device_path.to_string());
+            Box::pin(async { Ok(()) })
         }
     }
 
@@ -1953,7 +2121,7 @@ mod tests {
 
         let huge_item = make_media_item("huge.mp4", TransportMode::Mtp, 500_000_000_000_000);
         let created = mgr
-            .enqueue_batch(vec![huge_item], &make_destination(), false)
+            .enqueue_batch(vec![huge_item], &make_destination(), false, false)
             .await
             .expect("enqueue huge item");
         assert_eq!(created.len(), 1);
@@ -2054,7 +2222,7 @@ mod tests {
         let dup_item = make_media_item("dup.mp4", TransportMode::Adb, 1024);
         let fresh_item = make_media_item("fresh.mp4", TransportMode::Adb, 1024);
         let tasks = mgr
-            .enqueue_batch(vec![dup_item, fresh_item], &make_destination(), true)
+            .enqueue_batch(vec![dup_item, fresh_item], &make_destination(), true, false)
             .await
             .expect("enqueue batch");
 
@@ -2113,6 +2281,7 @@ mod tests {
             drive_file_id: None,
             state: TransferState::Paused,
             error_message: None,
+            delete_after_upload: false,
             created_at: 1_760_000_000,
             updated_at: 1_760_000_000,
         };
@@ -2126,6 +2295,7 @@ mod tests {
             reqwest::Client::new(),
             Arc::new(|_| {}),
             Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
         );
 
         mgr.cancel_task("cancel-task-1")
@@ -2169,6 +2339,7 @@ mod tests {
             drive_file_id: None,
             state: TransferState::Paused,
             error_message: None,
+            delete_after_upload: false,
             created_at: 1_760_000_000,
             updated_at: 1_760_000_000,
         };
@@ -2218,6 +2389,7 @@ mod tests {
             reqwest::Client::new(),
             Arc::new(move |ev| events_cb.lock().unwrap().push(ev)),
             Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
             base_url,
             10,
             // < 1 GiB free triggers StreamAdbDirect
@@ -2289,6 +2461,15 @@ mod tests {
             > {
                 Box::pin(async { Err("unused".to_string()) })
             }
+
+            fn delete_file<'a>(
+                &'a self,
+                _device_serial: &'a str,
+                _transport: TransportMode,
+                _device_path: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
         }
 
         let tmp = std::env::temp_dir().join(format!(
@@ -2317,6 +2498,7 @@ mod tests {
             reqwest::Client::new(),
             Arc::new(|_| {}),
             Arc::new(move |title, body| notifs_cb.lock().unwrap().push((title, body))),
+            Arc::new(|_| {}),
             "http://127.0.0.1:9".to_string(),
             10,
             Arc::new(|_| Ok(10_000_000_000)),
@@ -2324,7 +2506,7 @@ mod tests {
 
         let item = make_media_item("slow.mp4", TransportMode::Mtp, 18);
         let tasks = mgr
-            .enqueue_batch(vec![item], &make_destination(), false)
+            .enqueue_batch(vec![item], &make_destination(), false, false)
             .await
             .expect("enqueue slow pull");
         let task_id = tasks[0].id.clone();
@@ -2389,6 +2571,15 @@ mod tests {
             > {
                 Box::pin(async { Err("unused".to_string()) })
             }
+
+            fn delete_file<'a>(
+                &'a self,
+                _device_serial: &'a str,
+                _transport: TransportMode,
+                _device_path: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
         }
 
         let tmp = std::env::temp_dir().join(format!(
@@ -2415,6 +2606,7 @@ mod tests {
             reqwest::Client::new(),
             Arc::new(|_| {}),
             Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
             "http://127.0.0.1:9".to_string(),
             10,
             Arc::new(move |_| Ok(free_bytes_cb.load(Ordering::SeqCst))),
@@ -2423,7 +2615,7 @@ mod tests {
         let item1 = make_media_item("vid1.mp4", TransportMode::Mtp, 2_000_000_000);
         let item2 = make_media_item("vid2.mp4", TransportMode::Mtp, 2_000_000_000);
         let tasks = mgr
-            .enqueue_batch(vec![item1, item2], &make_destination(), false)
+            .enqueue_batch(vec![item1, item2], &make_destination(), false, false)
             .await
             .expect("enqueue 2 mtp items");
 
@@ -2491,6 +2683,15 @@ mod tests {
             > {
                 Box::pin(async { Err("unused".to_string()) })
             }
+
+            fn delete_file<'a>(
+                &'a self,
+                _device_serial: &'a str,
+                _transport: TransportMode,
+                _device_path: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
         }
 
         let tmp = std::env::temp_dir().join(format!(
@@ -2551,6 +2752,7 @@ mod tests {
             reqwest::Client::new(),
             Arc::new(|_| {}),
             Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
             base_url,
             10,
             Arc::new(|_| Ok(10_000_000_000)),
@@ -2558,7 +2760,7 @@ mod tests {
 
         let item = make_media_item("after_pull.mp4", TransportMode::Mtp, payload.len() as u64);
         let tasks = mgr
-            .enqueue_batch(vec![item], &make_destination(), false)
+            .enqueue_batch(vec![item], &make_destination(), false, false)
             .await
             .expect("enqueue");
 
@@ -2636,6 +2838,7 @@ mod tests {
             reqwest::Client::new(),
             Arc::new(move |ev| events_cb.lock().unwrap().push(ev)),
             Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
             base_url,
             10,
             Arc::new(|_| Ok(10_000_000_000)),
@@ -2643,7 +2846,7 @@ mod tests {
 
         let item = make_media_item("final_pause.mp4", TransportMode::Adb, payload.len() as u64);
         let tasks = mgr
-            .enqueue_batch(vec![item], &make_destination(), false)
+            .enqueue_batch(vec![item], &make_destination(), false, false)
             .await
             .expect("enqueue");
         let task_id = tasks[0].id.clone();
@@ -2668,6 +2871,199 @@ mod tests {
             "Completed final chunk must not transition through Paused"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_delete_after_upload_only_deletes_after_verified_upload() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cabledrive-mgr-delete-gate-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let staging_dir = tmp.join("staging");
+        let tokens_path = tmp.join("tokens.dpapi");
+        let db = Arc::new(Database::open_in_memory().expect("open db"));
+        seed_auth(&db, &tokens_path);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("mock addr");
+        let base_url = format!("http://{addr}");
+        let base_srv = base_url.clone();
+
+        // 4 sequential runs against one server:
+        // 1) delete_after_upload = true, verify returns exact 512 bytes & trashed=false -> DELETES
+        // 2) delete_after_upload = false -> NO verify call, NO delete
+        // 3) delete_after_upload = true, verify returns mismatched size (256 != 512) -> NO delete, keeps Completed + error_message
+        // 4) skip_duplicates = true + delete_after_upload = true -> duplicate found + verify ok -> DELETES, keeps Skipped
+        let srv_handle = tokio::spawn(async move {
+            let mut upload_idx = 0usize;
+            for _ in 0..10 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (method, target, _, _) = read_http_req(&mut stream).await;
+                if method == "POST" && target.starts_with("/upload/drive/v3/files") {
+                    upload_idx += 1;
+                    let loc = format!("{base_srv}/upload/sess-{upload_idx}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                } else if method == "PUT" && target.starts_with("/upload/sess-") {
+                    let id = if target.ends_with("1") {
+                        "drive-verify-ok"
+                    } else if target.ends_with("2") {
+                        "drive-keep-copy"
+                    } else {
+                        "drive-verify-bad"
+                    };
+                    let body = format!(r#"{{"id":"{id}"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                } else if method == "GET" && target.starts_with("/drive/v3/files/drive-verify-ok") {
+                    let body = r#"{"id":"drive-verify-ok","size":"512","trashed":false}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                } else if method == "GET" && target.starts_with("/drive/v3/files/drive-verify-bad") {
+                    let body = r#"{"id":"drive-verify-bad","size":"256","trashed":false}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                } else if method == "GET" && target.starts_with("/drive/v3/files/dup-verified-ok") {
+                    let body = r#"{"id":"dup-verified-ok","size":"512","trashed":false}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                } else if method == "GET" && target.starts_with("/drive/v3/files?") {
+                    let body = r#"{"files":[{"id":"dup-verified-ok","name":"dup_move.mp4","size":"512"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    panic!("unexpected request: {method} {target}");
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let payload = vec![3u8; 512];
+        let media_src = Arc::new(MockMediaSource::new(payload.clone()));
+        let deleted_events = Arc::new(Mutex::new(Vec::<PhoneMediaDeletedEvent>::new()));
+        let deleted_cb = Arc::clone(&deleted_events);
+
+        let mgr = TransferManager::with_options(
+            Arc::clone(&db),
+            tokens_path,
+            staging_dir,
+            media_src.clone(),
+            reqwest::Client::new(),
+            Arc::new(|_| {}),
+            Arc::new(|_, _| {}),
+            Arc::new(move |ev| deleted_cb.lock().unwrap().push(ev)),
+            base_url,
+            10,
+            Arc::new(|_| Ok(10_000_000_000)),
+        );
+
+        let wait_idle = |mgr: &Arc<TransferManager>| {
+            let mgr = Arc::clone(mgr);
+            async move {
+                for _ in 0..50 {
+                    if mgr.active_count() == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+
+        // Case 1: verified upload with delete_after_upload = true -> deleted
+        let item_ok = make_media_item("move_ok.mp4", TransportMode::Adb, 512);
+        let t_ok = mgr
+            .enqueue_batch(vec![item_ok.clone()], &make_destination(), false, true)
+            .await
+            .expect("enqueue move_ok");
+        wait_idle(&mgr).await;
+
+        let row_ok = db.get_transfer(&t_ok[0].id).unwrap().unwrap();
+        assert_eq!(row_ok.state, TransferState::Completed);
+        assert!(row_ok.delete_after_upload);
+        assert_eq!(row_ok.error_message, None);
+        assert_eq!(media_src.delete_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *media_src.deleted_paths.lock().unwrap(),
+            vec![item_ok.device_path.clone()]
+        );
+        assert_eq!(deleted_events.lock().unwrap().len(), 1);
+        assert_eq!(deleted_events.lock().unwrap()[0].task_id, t_ok[0].id);
+
+        // Case 2: delete_after_upload = false -> NOT deleted
+        let item_keep = make_media_item("keep_copy.mp4", TransportMode::Adb, 512);
+        let t_keep = mgr
+            .enqueue_batch(vec![item_keep], &make_destination(), false, false)
+            .await
+            .expect("enqueue keep_copy");
+        wait_idle(&mgr).await;
+
+        let row_keep = db.get_transfer(&t_keep[0].id).unwrap().unwrap();
+        assert_eq!(row_keep.state, TransferState::Completed);
+        assert!(!row_keep.delete_after_upload);
+        assert_eq!(row_keep.error_message, None);
+        assert_eq!(media_src.delete_calls.load(Ordering::SeqCst), 1);
+
+        // Case 3: delete_after_upload = true, Drive size mismatch -> NOT deleted, Completed preserved + info error
+        let item_bad = make_media_item("move_bad.mp4", TransportMode::Adb, 512);
+        let t_bad = mgr
+            .enqueue_batch(vec![item_bad], &make_destination(), false, true)
+            .await
+            .expect("enqueue move_bad");
+        wait_idle(&mgr).await;
+
+        let row_bad = db.get_transfer(&t_bad[0].id).unwrap().unwrap();
+        assert_eq!(row_bad.state, TransferState::Completed);
+        assert_eq!(
+            row_bad.drive_file_id.as_deref(),
+            Some("drive-verify-bad")
+        );
+        assert!(row_bad
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Drive verification failed"));
+        assert_eq!(media_src.delete_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(deleted_events.lock().unwrap().len(), 1);
+
+        // Case 4: skip_duplicates = true + delete_after_upload = true -> verifies Drive copy, then deletes phone copy
+        let item_dup = make_media_item("dup_move.mp4", TransportMode::Adb, 512);
+        let t_dup = mgr
+            .enqueue_batch(vec![item_dup.clone()], &make_destination(), true, true)
+            .await
+            .expect("enqueue dup_move");
+        wait_idle(&mgr).await;
+
+        let row_dup = db.get_transfer(&t_dup[0].id).unwrap().unwrap();
+        assert_eq!(row_dup.state, TransferState::Skipped);
+        assert_eq!(row_dup.drive_file_id.as_deref(), Some("dup-verified-ok"));
+        assert_eq!(row_dup.error_message, None);
+        assert_eq!(media_src.delete_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(deleted_events.lock().unwrap().len(), 2);
+        assert_eq!(deleted_events.lock().unwrap()[1].task_id, t_dup[0].id);
+
+        srv_handle.await.expect("mock server done");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

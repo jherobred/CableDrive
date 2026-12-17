@@ -272,6 +272,8 @@ export async function checkForUpdate(): Promise<UpdateInfo> {
     latestVersion: "0.1.0",
     updateAvailable: false,
     releaseUrl: "https://github.com/jherobred/CableDrive/releases",
+    portableUrl: null,
+    portableName: null,
     installerUrl: null,
     installerName: null,
     checksumUrl: null,

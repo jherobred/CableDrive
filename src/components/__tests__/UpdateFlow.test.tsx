@@ -34,6 +34,9 @@ function makeUpdateInfo(overrides: Partial<UpdateInfo> = {}): UpdateInfo {
     latestVersion: "0.2.0",
     updateAvailable: true,
     releaseUrl: "https://github.com/jherobred/CableDrive/releases/tag/v0.2.0",
+    portableUrl:
+      "https://github.com/jherobred/CableDrive/releases/download/v0.2.0/CableDrive-0.2.0-portable.exe",
+    portableName: "CableDrive-0.2.0-portable.exe",
     installerUrl:
       "https://github.com/jherobred/CableDrive/releases/download/v0.2.0/CableDrive_0.2.0_x64-setup.exe",
     installerName: "CableDrive_0.2.0_x64-setup.exe",

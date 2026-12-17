@@ -23,7 +23,9 @@ use crate::device::manager::DeviceManager;
 use crate::models::{DeviceInfo, TransportMode};
 use crate::storage::db::Database;
 use crate::thumbs::engine::{is_valid_cache_filename, ThumbnailEngine, DEFAULT_CACHE_MAX_BYTES};
-use crate::transfer::manager::{MediaSource, NotifyCallback, ProgressCallback, TransferManager};
+use crate::transfer::manager::{
+    MediaDeletedCallback, MediaSource, NotifyCallback, ProgressCallback, TransferManager,
+};
 
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -58,6 +60,15 @@ impl MediaSource for DeviceMediaSource {
     ) -> Pin<Box<dyn Future<Output = Result<Box<dyn AsyncRead + Unpin + Send>, String>> + Send + 'a>>
     {
         Box::pin(self.0.open_adb_stream(device_serial, device_path))
+    }
+
+    fn delete_file<'a>(
+        &'a self,
+        device_serial: &'a str,
+        transport: TransportMode,
+        device_path: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(self.0.delete_file(device_serial, transport, device_path))
     }
 }
 
@@ -492,6 +503,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .register_uri_scheme_protocol("thumb", handle_thumb_protocol)
         .setup(|app| {
+            updater::cleanup_stale_old_exe();
             let data_dir = storage::app_data_dir()?;
             let tokens_path = storage::tokens_path(&data_dir);
             let db = Arc::new(Database::open(&storage::db_path(&data_dir))?);
@@ -528,6 +540,11 @@ pub fn run() {
                 tray::send_notification(&app_for_notify, &title, &body);
             });
 
+            let app_for_deleted = app.handle().clone();
+            let on_media_deleted: MediaDeletedCallback = Arc::new(move |event| {
+                let _ = app_for_deleted.emit("phone-media-deleted", &event);
+            });
+
             let media_source: Arc<dyn MediaSource> =
                 Arc::new(DeviceMediaSource(Arc::clone(&device_manager)));
             let transfer_manager = TransferManager::new(
@@ -538,6 +555,7 @@ pub fn run() {
                 http.clone(),
                 on_progress,
                 on_notify,
+                on_media_deleted,
             );
 
             let initial_active = transfer_manager.active_count();
@@ -631,6 +649,7 @@ pub fn run() {
             commands::clear_thumbnail_cache,
             commands::get_tool_status,
             commands::check_for_update,
+            commands::apply_in_place_update,
             commands::download_and_launch_update,
         ])
         .build(tauri::generate_context!())

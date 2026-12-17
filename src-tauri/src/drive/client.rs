@@ -38,6 +38,13 @@ struct DriveFileSummary {
     size: Option<serde_json::Value>,
 }
 
+#[derive(Deserialize)]
+struct DriveVerifyFileResponse {
+    id: Option<String>,
+    size: Option<serde_json::Value>,
+    trashed: Option<bool>,
+}
+
 pub fn escape_drive_query_literal(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\'', "\\'")
 }
@@ -178,6 +185,63 @@ pub async fn find_duplicate_in_folder(
     }
 
     Ok(None)
+}
+
+pub async fn verify_uploaded_file(
+    http: &reqwest::Client,
+    base_url: &str,
+    access_token: &str,
+    drive_file_id: &str,
+    expected_size: u64,
+) -> Result<bool, String> {
+    let clean_id = drive_file_id.trim();
+    if clean_id.is_empty() {
+        return Err("Google Drive file ID is empty.".to_string());
+    }
+    let base = base_url.trim_end_matches('/');
+    let mut url = Url::parse(&format!("{base}/drive/v3/files/"))
+        .map_err(|e| format!("failed to build Google Drive verify URL: {e}"))?;
+    url.path_segments_mut()
+        .map_err(|_| "invalid Google Drive base URL".to_string())?
+        .pop_if_empty()
+        .push(clean_id);
+    url.query_pairs_mut()
+        .append_pair("fields", "id,size,trashed")
+        .append_pair("supportsAllDrives", "true");
+
+    let resp = http
+        .get(url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| format!("failed to verify file on Google Drive: {e}"))?;
+
+    let status = resp.status();
+    if status == StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(match status {
+            StatusCode::UNAUTHORIZED => {
+                "Google Drive authentication expired. Please sign in again.".to_string()
+            }
+            StatusCode::FORBIDDEN => {
+                "Access denied while verifying uploaded file on Google Drive.".to_string()
+            }
+            _ => format!("Google Drive file verification error ({status}): {body}"),
+        });
+    }
+
+    let meta: DriveVerifyFileResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("failed to parse Google Drive verify metadata: {e}"))?;
+
+    let id_matches = meta.id.as_deref() == Some(clean_id);
+    let not_trashed = meta.trashed == Some(false);
+    let size_matches = meta.size.as_ref().and_then(parse_json_u64) == Some(expected_size);
+    Ok(id_matches && not_trashed && size_matches)
 }
 
 fn parse_json_u64(val: &serde_json::Value) -> Option<u64> {
@@ -361,5 +425,75 @@ mod tests {
         .expect("duplicate check miss ok");
         let _ = handle_miss.await.unwrap();
         assert_eq!(not_found, None);
+    }
+
+    #[tokio::test]
+    async fn test_verify_uploaded_file_checks_size_and_trashed() {
+        let http = reqwest::Client::new();
+
+        // Exact match with string size & trashed=false -> Ok(true)
+        let (base_ok, handle_ok) = spawn_single_response_server(
+            "200 OK",
+            r#"{"id":"drive-file-1","size":"1048576","trashed":false}"#,
+        )
+        .await;
+        let verified = verify_uploaded_file(&http, &base_ok, "tok", "drive-file-1", 1_048_576)
+            .await
+            .expect("verify ok");
+        let req = handle_ok.await.unwrap();
+        let req_line = req.lines().next().unwrap_or("");
+        assert!(req_line.contains("/drive/v3/files/drive-file-1?"));
+        assert!(req.contains("fields=id%2Csize%2Ctrashed"));
+        assert!(req.contains("supportsAllDrives=true"));
+        assert!(verified);
+
+        // Size mismatch -> Ok(false)
+        let (base_size, handle_size) = spawn_single_response_server(
+            "200 OK",
+            r#"{"id":"drive-file-1","size":"999","trashed":false}"#,
+        )
+        .await;
+        assert!(
+            !verify_uploaded_file(&http, &base_size, "tok", "drive-file-1", 1_048_576)
+                .await
+                .expect("verify size mismatch")
+        );
+        let _ = handle_size.await.unwrap();
+
+        // Trashed=true -> Ok(false)
+        let (base_trashed, handle_trashed) = spawn_single_response_server(
+            "200 OK",
+            r#"{"id":"drive-file-1","size":"1048576","trashed":true}"#,
+        )
+        .await;
+        assert!(
+            !verify_uploaded_file(&http, &base_trashed, "tok", "drive-file-1", 1_048_576)
+                .await
+                .expect("verify trashed")
+        );
+        let _ = handle_trashed.await.unwrap();
+
+        // ID mismatch -> Ok(false)
+        let (base_id, handle_id) = spawn_single_response_server(
+            "200 OK",
+            r#"{"id":"other-file-id","size":"1048576","trashed":false}"#,
+        )
+        .await;
+        assert!(
+            !verify_uploaded_file(&http, &base_id, "tok", "drive-file-1", 1_048_576)
+                .await
+                .expect("verify id mismatch")
+        );
+        let _ = handle_id.await.unwrap();
+
+        // 404 Not Found -> Ok(false)
+        let (base_404, handle_404) =
+            spawn_single_response_server("404 Not Found", r#"{"error":{"code":404}}"#).await;
+        assert!(
+            !verify_uploaded_file(&http, &base_404, "tok", "drive-file-1", 1_048_576)
+                .await
+                .expect("verify 404")
+        );
+        let _ = handle_404.await.unwrap();
     }
 }

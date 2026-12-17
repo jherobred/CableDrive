@@ -9,8 +9,8 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::{Child, ChildStdout};
 
 use crate::device::adb::{
-    discover_adb_path, list_adb_devices, open_adb_file_stream, pull_adb_file, pull_adb_file_head,
-    pull_adb_mediastore_thumbnail, scan_adb_media,
+    delete_adb_file, discover_adb_path, list_adb_devices, open_adb_file_stream, pull_adb_file,
+    pull_adb_file_head, pull_adb_mediastore_thumbnail, scan_adb_media,
 };
 use crate::device::wpd::WpdClient;
 use crate::models::{DeviceConnectionState, DeviceInfo, MediaItem, TransportMode};
@@ -298,10 +298,10 @@ impl DeviceManager {
     pub async fn scan_media<F>(
         &self,
         device_id: &str,
-        on_progress: F,
+        on_batch: F,
     ) -> Result<Vec<MediaItem>, String>
     where
-        F: Fn(usize, &str) + Send + Sync,
+        F: Fn(Vec<MediaItem>, usize, &str) + Send + Sync,
     {
         if let Some(device) = self.resolve_device(device_id).await {
             if device.state != DeviceConnectionState::Connected {
@@ -314,7 +314,7 @@ impl DeviceManager {
                     let adb = self
                         .adb_path()
                         .ok_or_else(|| "ADB executable not found. Configure adb.exe path in Settings.".to_string())?;
-                    scan_adb_media(&adb, &device.serial, on_progress).await
+                    scan_adb_media(&adb, &device.serial, on_batch).await
                 }
                 TransportMode::Mtp => {
                     let pnp_id = device
@@ -322,7 +322,7 @@ impl DeviceManager {
                         .strip_prefix("mtp:")
                         .unwrap_or(&device.id)
                         .to_string();
-                    self.wpd.scan_media(&pnp_id, &device.serial, on_progress).await
+                    self.wpd.scan_media(&pnp_id, &device.serial, on_batch).await
                 }
             };
         }
@@ -331,10 +331,30 @@ impl DeviceManager {
             let adb = self
                 .adb_path()
                 .ok_or_else(|| "ADB executable not found. Configure adb.exe path in Settings.".to_string())?;
-            return scan_adb_media(&adb, serial, on_progress).await;
+            return scan_adb_media(&adb, serial, on_batch).await;
         }
 
         Err(format!("Device not connected: {device_id}"))
+    }
+
+    pub async fn delete_file(
+        &self,
+        device_serial: &str,
+        transport: TransportMode,
+        device_path: &str,
+    ) -> Result<(), String> {
+        match transport {
+            TransportMode::Adb => {
+                let adb = self
+                    .adb_path()
+                    .ok_or_else(|| "ADB executable not found. Configure adb.exe path in Settings.".to_string())?;
+                delete_adb_file(&adb, device_serial, device_path).await
+            }
+            TransportMode::Mtp => {
+                let pnp_id = self.resolve_mtp_pnp_id(device_serial).await?;
+                self.wpd.delete_file(&pnp_id, device_path).await
+            }
+        }
     }
 
     pub async fn pull_file(

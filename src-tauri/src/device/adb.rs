@@ -2,13 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::device::transport::{classify_media_extension, is_excluded_media_path, make_media_id};
 use crate::models::{DeviceConnectionState, DeviceInfo, MediaItem, MediaType, TransportMode};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const ADB_SCAN_BATCH_SIZE: usize = 40;
 
 const MEDIASTORE_IMAGES_URI: &str = "content://media/external/images/media";
 const MEDIASTORE_VIDEO_URI: &str = "content://media/external/video/media";
@@ -102,6 +103,11 @@ pub fn discover_adb_path(override_path: Option<&str>) -> Option<PathBuf> {
     None
 }
 
+/// Escapes a remote Android path into a quoted `--where "_data='...'"` argument for MediaStore `content` queries.
+fn mediastore_data_where_arg(device_path: &str) -> String {
+    let sql_escaped_path = device_path.replace('\'', "''");
+    shell_single_quote(&format!("_data='{sql_escaped_path}'"))
+}
 /// Single-quotes a remote Android path for POSIX `/system/bin/sh` (`'` escaped as `'\''`).
 pub fn shell_single_quote(path: &str) -> String {
     let mut quoted = String::with_capacity(path.len() + 2);
@@ -245,144 +251,165 @@ fn valid_row_field<'a>(fields: &HashMap<&'static str, &'a str>, key: &str) -> Op
         .filter(|val| !val.is_empty() && !val.eq_ignore_ascii_case("NULL"))
 }
 
-/// Parses `adb shell content query` rows into `MediaItem` records without breaking on commas, spaces, apostrophes, or Unicode.
-pub fn parse_mediastore_rows(stdout: &str, serial: &str, media_type: MediaType) -> Vec<MediaItem> {
-    let mut items = Vec::new();
-
-    for line in stdout.lines() {
-        let Some(fields) = parse_mediastore_row_fields(line) else {
-            continue;
-        };
-        let Some(device_path) = valid_row_field(&fields, "_data") else {
-            continue;
-        };
-        if is_excluded_media_path(device_path) {
-            continue;
-        }
-
-        let filename = valid_row_field(&fields, "_display_name")
-            .unwrap_or_else(|| device_path.rsplit('/').next().unwrap_or(device_path));
-        let row_mime = valid_row_field(&fields, "mime_type");
-
-        let mime_type = match classify_media_extension(filename) {
-            Some((_, canonical_mime)) => row_mime
-                .filter(|m| m.contains('/'))
-                .unwrap_or(canonical_mime)
-                .to_string(),
-            None => {
-                // Keep extensionless MediaStore rows only if MediaStore provides a matching image/video MIME.
-                let has_extension = filename
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(filename)
-                    .contains('.');
-                match row_mime {
-                    Some(m)
-                        if !has_extension
-                            && (m.starts_with("image/") || m.starts_with("video/")) =>
-                    {
-                        m.to_string()
-                    }
-                    _ => continue,
-                }
-            }
-        };
-
-        let album = valid_row_field(&fields, "bucket_display_name")
-            .map(ToString::to_string)
-            .unwrap_or_else(|| parent_dir_name(device_path));
-
-        let size_bytes = valid_row_field(&fields, "_size")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-
-        let date_taken_sec = valid_row_field(&fields, "datetaken")
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|&ms| ms > 0)
-            .map(|ms| ms / 1000);
-
-        let modified_epoch = date_taken_sec.unwrap_or_else(|| {
-            valid_row_field(&fields, "date_modified")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0)
-        });
-
-        let width = valid_row_field(&fields, "width")
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&w| w > 0);
-        let height = valid_row_field(&fields, "height")
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&h| h > 0);
-
-        let duration_ms = if media_type == MediaType::Video {
-            valid_row_field(&fields, "duration")
-                .and_then(|s| s.parse::<u64>().ok())
-                .filter(|&d| d > 0)
-        } else {
-            None
-        };
-
-        items.push(MediaItem {
-            id: make_media_id(serial, device_path),
-            device_serial: serial.to_string(),
-            transport: TransportMode::Adb,
-            device_path: device_path.to_string(),
-            filename: filename.to_string(),
-            album,
-            media_type,
-            mime_type,
-            size_bytes,
-            modified_epoch,
-            duration_ms,
-            width,
-            height,
-        });
+fn parse_mediastore_line(line: &str, serial: &str, media_type: MediaType) -> Option<MediaItem> {
+    let fields = parse_mediastore_row_fields(line)?;
+    let device_path = valid_row_field(&fields, "_data")?;
+    if is_excluded_media_path(device_path) {
+        return None;
     }
 
-    items
+    let filename = valid_row_field(&fields, "_display_name")
+        .unwrap_or_else(|| device_path.rsplit('/').next().unwrap_or(device_path));
+    let row_mime = valid_row_field(&fields, "mime_type");
+
+    let mime_type = match classify_media_extension(filename) {
+        Some((_, canonical_mime)) => row_mime
+            .filter(|m| m.contains('/'))
+            .unwrap_or(canonical_mime)
+            .to_string(),
+        None => {
+            // Keep extensionless MediaStore rows only if MediaStore provides a matching image/video MIME.
+            let has_extension = filename
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(filename)
+                .contains('.');
+            match row_mime {
+                Some(m)
+                    if !has_extension && (m.starts_with("image/") || m.starts_with("video/")) =>
+                {
+                    m.to_string()
+                }
+                _ => return None,
+            }
+        }
+    };
+
+    let album = valid_row_field(&fields, "bucket_display_name")
+        .map(ToString::to_string)
+        .unwrap_or_else(|| parent_dir_name(device_path));
+
+    let size_bytes = valid_row_field(&fields, "_size")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let date_taken_sec = valid_row_field(&fields, "datetaken")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(|ms| ms / 1000);
+
+    let modified_epoch = date_taken_sec.unwrap_or_else(|| {
+        valid_row_field(&fields, "date_modified")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+    });
+
+    let width = valid_row_field(&fields, "width")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&w| w > 0);
+    let height = valid_row_field(&fields, "height")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&h| h > 0);
+
+    let duration_ms = if media_type == MediaType::Video {
+        valid_row_field(&fields, "duration")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&d| d > 0)
+    } else {
+        None
+    };
+
+    Some(MediaItem {
+        id: make_media_id(serial, device_path),
+        device_serial: serial.to_string(),
+        transport: TransportMode::Adb,
+        device_path: device_path.to_string(),
+        filename: filename.to_string(),
+        album,
+        media_type,
+        mime_type,
+        size_bytes,
+        modified_epoch,
+        duration_ms,
+        width,
+        height,
+    })
 }
 
-fn parse_find_stat_output<F>(stdout: &str, serial: &str, on_progress: &F) -> Vec<MediaItem>
-where
-    F: Fn(usize, &str),
-{
-    let mut items = Vec::new();
-    let mut current_dir = "Phone".to_string();
+/// Parses `adb shell content query` rows into `MediaItem` records without breaking on commas, spaces, apostrophes, or Unicode.
+pub fn parse_mediastore_rows(stdout: &str, serial: &str, media_type: MediaType) -> Vec<MediaItem> {
+    stdout
+        .lines()
+        .filter_map(|line| parse_mediastore_line(line, serial, media_type))
+        .collect()
+}
 
-    for raw_line in stdout.lines() {
+struct FallbackScanState {
+    current_dir: String,
+    batch: Vec<MediaItem>,
+}
+
+impl FallbackScanState {
+    fn new() -> Self {
+        Self {
+            current_dir: "Phone".to_string(),
+            batch: Vec::with_capacity(ADB_SCAN_BATCH_SIZE),
+        }
+    }
+
+    fn process_line<F>(
+        &mut self,
+        raw_line: &str,
+        serial: &str,
+        items: &mut Vec<MediaItem>,
+        seen_paths: &mut HashSet<String>,
+        on_batch: &F,
+    ) where
+        F: Fn(Vec<MediaItem>, usize, &str),
+    {
         let line = raw_line.trim_end_matches('\r');
         if let Some(dir) = line.strip_prefix("::DIR::") {
+            if !self.batch.is_empty() {
+                on_batch(
+                    std::mem::take(&mut self.batch),
+                    items.len(),
+                    &self.current_dir,
+                );
+            }
             let folder_label = dir.rsplit('/').next().unwrap_or(dir);
-            current_dir = if folder_label.is_empty() {
+            self.current_dir = if folder_label.is_empty() {
                 dir.to_string()
             } else {
                 folder_label.to_string()
             };
-            on_progress(items.len(), &current_dir);
-            continue;
+            on_batch(Vec::new(), items.len(), &self.current_dir);
+            return;
         }
 
         let mut parts = line.splitn(3, '|');
         let (Some(size_str), Some(mtime_str), Some(device_path)) =
             (parts.next(), parts.next(), parts.next())
         else {
-            continue;
+            return;
         };
         let device_path = device_path.trim();
         if device_path.is_empty() || is_excluded_media_path(device_path) {
-            continue;
+            return;
         }
 
         let filename = device_path.rsplit('/').next().unwrap_or(device_path);
         let Some((media_type, mime_type)) = classify_media_extension(filename) else {
-            continue;
+            return;
         };
+        if !seen_paths.insert(device_path.to_string()) {
+            return;
+        }
 
         let size_bytes = size_str.trim().parse::<u64>().unwrap_or(0);
         let modified_epoch = mtime_str.trim().parse::<i64>().unwrap_or(0);
         let album = parent_dir_name(device_path);
 
-        items.push(MediaItem {
+        let item = MediaItem {
             id: make_media_id(serial, device_path),
             device_serial: serial.to_string(),
             transport: TransportMode::Adb,
@@ -396,14 +423,47 @@ where
             duration_ms: None,
             width: None,
             height: None,
-        });
+        };
+        items.push(item.clone());
+        self.batch.push(item);
 
-        if items.len() % 50 == 0 {
-            on_progress(items.len(), &current_dir);
+        if self.batch.len() >= ADB_SCAN_BATCH_SIZE {
+            on_batch(
+                std::mem::take(&mut self.batch),
+                items.len(),
+                &self.current_dir,
+            );
         }
     }
 
-    on_progress(items.len(), &current_dir);
+    fn finish<F>(mut self, total_count: usize, on_batch: &F)
+    where
+        F: Fn(Vec<MediaItem>, usize, &str),
+    {
+        on_batch(
+            std::mem::take(&mut self.batch),
+            total_count,
+            &self.current_dir,
+        );
+    }
+}
+
+#[cfg(test)]
+fn parse_find_stat_output<F>(stdout: &str, serial: &str, on_progress: &F) -> Vec<MediaItem>
+where
+    F: Fn(usize, &str),
+{
+    let mut items = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut state = FallbackScanState::new();
+    let adapter = |_batch: Vec<MediaItem>, count: usize, dir: &str| {
+        on_progress(count, dir);
+    };
+
+    for raw_line in stdout.lines() {
+        state.process_line(raw_line, serial, &mut items, &mut seen_paths, &adapter);
+    }
+    state.finish(items.len(), &adapter);
     items
 }
 
@@ -417,13 +477,67 @@ fn output_has_mediastore_error(stdout: &str, stderr: &str) -> bool {
         || combined.contains("can't find service")
 }
 
-async fn query_mediastore(
+async fn stream_mediastore_lines<R, F>(
+    reader: R,
+    serial: &str,
+    media_type: MediaType,
+    folder_label: &str,
+    items: &mut Vec<MediaItem>,
+    seen_paths: &mut HashSet<String>,
+    on_batch: &F,
+) -> Result<(bool, Option<String>), String>
+where
+    R: AsyncRead + Unpin,
+    F: Fn(Vec<MediaItem>, usize, &str) + Send + Sync,
+{
+    let mut lines = BufReader::new(reader).lines();
+    let mut explicit_empty = false;
+    let mut error_banner: Option<String> = None;
+    let mut batch = Vec::with_capacity(ADB_SCAN_BATCH_SIZE);
+
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(|e| format!("failed reading adb content query output: {e}"))?
+    {
+        if line.to_ascii_lowercase().contains("no result found") {
+            explicit_empty = true;
+        }
+        if error_banner.is_none() && output_has_mediastore_error(&line, "") {
+            error_banner = Some(line.trim().to_string());
+        }
+        if let Some(item) = parse_mediastore_line(&line, serial, media_type) {
+            if seen_paths.insert(item.device_path.clone()) {
+                items.push(item.clone());
+                batch.push(item);
+                if batch.len() >= ADB_SCAN_BATCH_SIZE {
+                    on_batch(std::mem::take(&mut batch), items.len(), folder_label);
+                }
+            }
+        }
+    }
+
+    on_batch(std::mem::take(&mut batch), items.len(), folder_label);
+    Ok((explicit_empty, error_banner))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_mediastore_streaming<F>(
     adb_path: &Path,
     serial: &str,
     uri: &str,
     projection: &str,
-) -> Result<(String, bool), String> {
-    let output = adb_command(adb_path)
+    media_type: MediaType,
+    folder_label: &str,
+    items: &mut Vec<MediaItem>,
+    seen_paths: &mut HashSet<String>,
+    on_batch: &F,
+) -> Result<bool, String>
+where
+    F: Fn(Vec<MediaItem>, usize, &str) + Send + Sync,
+{
+    let mut child = adb_command(adb_path)
+        .kill_on_drop(true)
         .arg("-s")
         .arg(serial)
         .arg("shell")
@@ -433,24 +547,81 @@ async fn query_mediastore(
         .arg(uri)
         .arg("--projection")
         .arg(projection)
-        .output()
-        .await
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("failed to spawn adb content query: {e}"))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "adb content query missing piped stdout".to_string())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "adb content query missing piped stderr".to_string())?;
 
-    if !output.status.success() || output_has_mediastore_error(&stdout, &stderr) {
-        let msg = if stderr.trim().is_empty() {
-            stdout.trim().to_string()
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let stream_res = stream_mediastore_lines(
+        stdout,
+        serial,
+        media_type,
+        folder_label,
+        items,
+        seen_paths,
+        on_batch,
+    )
+    .await;
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("failed waiting for adb content query: {e}"))?;
+    let stderr_str = stderr_task.await.unwrap_or_default();
+
+    let (explicit_empty, error_banner) = stream_res?;
+    if !status.success() || error_banner.is_some() || output_has_mediastore_error("", &stderr_str) {
+        let msg = if !stderr_str.trim().is_empty() {
+            stderr_str.trim().to_string()
         } else {
-            stderr.trim().to_string()
+            error_banner.unwrap_or_else(|| format!("exit {status}"))
         };
         return Err(format!("MediaStore query failed ({uri}): {msg}"));
     }
 
-    let explicit_empty = stdout.to_ascii_lowercase().contains("no result found");
-    Ok((stdout, explicit_empty))
+    Ok(explicit_empty)
+}
+
+async fn stream_find_stat_lines<R, F>(
+    reader: R,
+    serial: &str,
+    items: &mut Vec<MediaItem>,
+    seen_paths: &mut HashSet<String>,
+    on_batch: &F,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin,
+    F: Fn(Vec<MediaItem>, usize, &str) + Send + Sync,
+{
+    let mut lines = BufReader::new(reader).lines();
+    let mut state = FallbackScanState::new();
+
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(|e| format!("failed reading adb fallback output: {e}"))?
+    {
+        state.process_line(&line, serial, items, seen_paths, on_batch);
+    }
+
+    state.finish(items.len(), on_batch);
+    Ok(())
 }
 
 /// Lists connected, unauthorized, and offline devices reported by `adb devices -l`.
@@ -475,63 +646,60 @@ pub async fn list_adb_devices(adb_path: &Path) -> Result<Vec<DeviceInfo>, String
     Ok(parse_adb_devices_output(&stdout))
 }
 
-/// Scans media over ADB using MediaStore first (internal + microSD) and falling back to `find + stat`.
+/// Scans media over ADB using MediaStore first (internal + microSD) and falling back to `find + stat`,
+/// streaming incremental batches as rows arrive.
 pub async fn scan_adb_media<F>(
     adb_path: &Path,
     serial: &str,
-    on_progress: F,
+    on_batch: F,
 ) -> Result<Vec<MediaItem>, String>
 where
-    F: Fn(usize, &str) + Send + Sync,
+    F: Fn(Vec<MediaItem>, usize, &str) + Send + Sync,
 {
-    on_progress(0, "MediaStore");
-
-    let images_res = query_mediastore(
-        adb_path,
-        serial,
-        MEDIASTORE_IMAGES_URI,
-        MEDIASTORE_IMAGES_PROJECTION,
-    )
-    .await;
+    on_batch(Vec::new(), 0, "MediaStore");
 
     let mut items = Vec::new();
     let mut seen_paths = HashSet::new();
     let mut need_fallback = false;
     let mut img_explicit_empty = false;
 
-    match images_res {
-        Ok((stdout, explicit_empty)) => {
+    match query_mediastore_streaming(
+        adb_path,
+        serial,
+        MEDIASTORE_IMAGES_URI,
+        MEDIASTORE_IMAGES_PROJECTION,
+        MediaType::Photo,
+        "Photos",
+        &mut items,
+        &mut seen_paths,
+        &on_batch,
+    )
+    .await
+    {
+        Ok(explicit_empty) => {
             img_explicit_empty = explicit_empty;
-            for item in parse_mediastore_rows(&stdout, serial, MediaType::Photo) {
-                if seen_paths.insert(item.device_path.clone()) {
-                    items.push(item);
-                }
-            }
-            on_progress(items.len(), "Photos");
         }
         Err(_) => {
             need_fallback = true;
         }
     }
 
-    let videos_res = query_mediastore(
+    let mut vid_explicit_empty = false;
+    match query_mediastore_streaming(
         adb_path,
         serial,
         MEDIASTORE_VIDEO_URI,
         MEDIASTORE_VIDEO_PROJECTION,
+        MediaType::Video,
+        "Videos",
+        &mut items,
+        &mut seen_paths,
+        &on_batch,
     )
-    .await;
-
-    let mut vid_explicit_empty = false;
-    match videos_res {
-        Ok((stdout, explicit_empty)) => {
+    .await
+    {
+        Ok(explicit_empty) => {
             vid_explicit_empty = explicit_empty;
-            for item in parse_mediastore_rows(&stdout, serial, MediaType::Video) {
-                if seen_paths.insert(item.device_path.clone()) {
-                    items.push(item);
-                }
-            }
-            on_progress(items.len(), "Videos");
         }
         Err(_) => {
             need_fallback = true;
@@ -544,29 +712,52 @@ where
     }
 
     if need_fallback {
-        let output = adb_command(adb_path)
+        let mut child = adb_command(adb_path)
+            .kill_on_drop(true)
             .arg("-s")
             .arg(serial)
             .arg("shell")
             .arg(FALLBACK_FIND_SCRIPT)
-            .output()
-            .await
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("failed to run adb fallback scan: {e}"))?;
 
-        if !output.status.success() && items.is_empty() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "adb fallback scan missing piped stdout".to_string())?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "adb fallback scan missing piped stderr".to_string())?;
+
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let stream_res =
+            stream_find_stat_lines(stdout, serial, &mut items, &mut seen_paths, &on_batch).await;
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("failed waiting for adb fallback scan: {e}"))?;
+        let stderr_str = stderr_task.await.unwrap_or_default();
+
+        if let Err(err) = stream_res {
+            if items.is_empty() {
+                return Err(err);
+            }
+        }
+        if !status.success() && items.is_empty() {
             return Err(format!(
                 "ADB media scan failed (MediaStore unavailable and fallback exited with {}): {}",
-                output.status,
-                stderr.trim()
+                status,
+                stderr_str.trim()
             ));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for item in parse_find_stat_output(&stdout, serial, &on_progress) {
-            if seen_paths.insert(item.device_path.clone()) {
-                items.push(item);
-            }
         }
     }
 
@@ -575,7 +766,7 @@ where
             .cmp(&a.modified_epoch)
             .then_with(|| a.filename.cmp(&b.filename))
     });
-    on_progress(items.len(), "Complete");
+    on_batch(Vec::new(), items.len(), "Complete");
     Ok(items)
 }
 
@@ -621,7 +812,81 @@ pub async fn pull_adb_file(
     Ok(())
 }
 
-/// Spawns `adb -s <serial> exec-out cat <quoted_path>` with piped stdout and `CREATE_NO_WINDOW`.
+/// Deletes a verified file from the Android device over ADB, confirms absence,
+/// and best-effort purges its MediaStore row so Android Gallery updates immediately.
+pub async fn delete_adb_file(
+    adb_path: &Path,
+    serial: &str,
+    device_path: &str,
+) -> Result<(), String> {
+    if device_path.trim().is_empty() {
+        return Err("ADB device path must not be empty.".to_string());
+    }
+
+    let quoted_path = shell_single_quote(device_path);
+    let rm_output = adb_command(adb_path)
+        .arg("-s")
+        .arg(serial)
+        .arg("shell")
+        .arg("rm")
+        .arg("-f")
+        .arg(&quoted_path)
+        .output()
+        .await
+        .map_err(|e| format!("failed to spawn adb shell rm for {device_path}: {e}"))?;
+
+    if !rm_output.status.success() {
+        let stderr = String::from_utf8_lossy(&rm_output.stderr);
+        let stdout = String::from_utf8_lossy(&rm_output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(format!(
+            "adb shell rm failed for {device_path} (exit {}): {detail}",
+            rm_output.status
+        ));
+    }
+
+    let check_output = adb_command(adb_path)
+        .arg("-s")
+        .arg(serial)
+        .arg("shell")
+        .arg("test")
+        .arg("!")
+        .arg("-e")
+        .arg(&quoted_path)
+        .output()
+        .await
+        .map_err(|e| format!("failed to verify deletion of {device_path}: {e}"))?;
+
+    if !check_output.status.success() {
+        let stderr = String::from_utf8_lossy(&check_output.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("File still exists on device after delete: {device_path}")
+        } else {
+            format!("Could not verify deletion of {device_path}: {detail}")
+        });
+    }
+
+    let where_file = mediastore_data_where_arg(device_path);
+    let _ = adb_command(adb_path)
+        .arg("-s")
+        .arg(serial)
+        .arg("shell")
+        .arg("content")
+        .arg("delete")
+        .arg("--uri")
+        .arg("content://media/external/file")
+        .arg("--where")
+        .arg(where_file)
+        .output()
+        .await;
+
+    Ok(())
+}
 pub async fn open_adb_file_stream(
     adb_path: &Path,
     serial: &str,
@@ -816,8 +1081,7 @@ pub async fn pull_adb_mediastore_thumbnail(
         ),
     };
 
-    let sql_escaped_path = device_path.replace('\'', "''");
-    let where_media = shell_single_quote(&format!("_data='{sql_escaped_path}'"));
+    let where_media = mediastore_data_where_arg(device_path);
     let id_output = adb_command(adb_path)
         .arg("-s")
         .arg(serial)
@@ -1018,5 +1282,83 @@ Row: 1 _data=/sdcard/DCIM/.thumbnails/123.jpg, _display_name=123.jpg, bucket_dis
         let found = discover_adb_path(Some(&fake_adb.to_string_lossy()));
         assert_eq!(found.as_deref(), Some(fake_adb.as_path()));
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_stream_mediastore_and_find_stat_flush_batches_of_40() {
+        let mut mediastore_rows = String::new();
+        for i in 0..45 {
+            mediastore_rows.push_str(&format!(
+                "Row: {i} _data=/sdcard/DCIM/Camera/IMG_{i:04}.jpg, _display_name=IMG_{i:04}.jpg, bucket_display_name=Camera, mime_type=image/jpeg, _size=1024, date_modified=1765900000, datetaken=NULL, width=1920, height=1080\n"
+            ));
+        }
+
+        let batches = std::sync::Mutex::new(Vec::<(usize, usize, String)>::new());
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        let (empty, err_banner) = stream_mediastore_lines(
+            std::io::Cursor::new(mediastore_rows.into_bytes()),
+            "SER1",
+            MediaType::Photo,
+            "Photos",
+            &mut items,
+            &mut seen,
+            &|batch, scanned, folder| {
+                batches
+                    .lock()
+                    .unwrap()
+                    .push((batch.len(), scanned, folder.to_string()));
+            },
+        )
+        .await
+        .expect("stream mediastore lines");
+
+        assert!(!empty);
+        assert_eq!(err_banner, None);
+        assert_eq!(items.len(), 45);
+        assert_eq!(
+            *batches.lock().unwrap(),
+            vec![
+                (40, 40, "Photos".to_string()),
+                (5, 45, "Photos".to_string()),
+            ]
+        );
+
+        let mut stat_rows = String::from("::DIR::/sdcard/DCIM\n");
+        for i in 0..42 {
+            stat_rows.push_str(&format!("2048|1765900000|/sdcard/DCIM/Camera/CLIP_{i:04}.mp4\n"));
+        }
+        let stat_batches = std::sync::Mutex::new(Vec::<(usize, usize, String)>::new());
+        let mut stat_items = Vec::new();
+        let mut stat_seen = HashSet::new();
+        stream_find_stat_lines(
+            std::io::Cursor::new(stat_rows.into_bytes()),
+            "SER1",
+            &mut stat_items,
+            &mut stat_seen,
+            &|batch, scanned, folder| {
+                stat_batches
+                    .lock()
+                    .unwrap()
+                    .push((batch.len(), scanned, folder.to_string()));
+            },
+        )
+        .await
+        .expect("stream find stat lines");
+
+        assert_eq!(stat_items.len(), 42);
+        assert_eq!(
+            *stat_batches.lock().unwrap(),
+            vec![
+                (0, 0, "DCIM".to_string()),
+                (40, 40, "DCIM".to_string()),
+                (2, 42, "DCIM".to_string()),
+            ]
+        );
+
+        assert_eq!(
+            mediastore_data_where_arg("/sdcard/DCIM/Mom's Photo.jpg"),
+            "'_data='\\''/sdcard/DCIM/Mom'\\'''\\''s Photo.jpg'\\'''"
+        );
     }
 }

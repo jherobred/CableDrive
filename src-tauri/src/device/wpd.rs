@@ -8,23 +8,25 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use windows::core::{PCWSTR, PROPVARIANT, PWSTR, BSTR, GUID};
 use windows::Win32::Devices::PortableDevices::{
     IPortableDevice, IPortableDeviceContent, IPortableDeviceKeyCollection,
-    IPortableDeviceManager, IPortableDeviceProperties, IPortableDeviceValues, PortableDevice,
-    PortableDeviceKeyCollection, PortableDeviceManager, PortableDeviceValues,
-    WPD_CLIENT_DESIRED_ACCESS, WPD_CLIENT_MAJOR_VERSION, WPD_CLIENT_MINOR_VERSION, WPD_CLIENT_NAME,
-    WPD_CLIENT_REVISION, WPD_CONTENT_TYPE_FOLDER, WPD_DEVICE_FRIENDLY_NAME, WPD_DEVICE_MODEL,
-    WPD_DEVICE_OBJECT_ID, WPD_DEVICE_PROTOCOL, WPD_DEVICE_SERIAL_NUMBER, WPD_DEVICE_TYPE,
-    WPD_DEVICE_TYPE_CAMERA, WPD_DEVICE_TYPE_MEDIA_PLAYER, WPD_DEVICE_TYPE_PHONE,
-    WPD_DEVICE_TYPE_VIDEO, WPD_FUNCTIONAL_CATEGORY_STORAGE, WPD_FUNCTIONAL_OBJECT_CATEGORY,
-    WPD_MEDIA_DURATION, WPD_MEDIA_HEIGHT, WPD_MEDIA_WIDTH, WPD_OBJECT_CONTENT_TYPE,
-    WPD_OBJECT_DATE_CREATED, WPD_OBJECT_DATE_MODIFIED, WPD_OBJECT_NAME,
-    WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_SIZE, WPD_RESOURCE_DEFAULT, WPD_RESOURCE_THUMBNAIL,
+    IPortableDeviceManager, IPortableDevicePropVariantCollection, IPortableDeviceProperties,
+    IPortableDeviceValues, PortableDevice, PortableDeviceKeyCollection, PortableDeviceManager,
+    PortableDevicePropVariantCollection, PortableDeviceValues,
+    PORTABLE_DEVICE_DELETE_NO_RECURSION, WPD_CLIENT_DESIRED_ACCESS, WPD_CLIENT_MAJOR_VERSION,
+    WPD_CLIENT_MINOR_VERSION, WPD_CLIENT_NAME, WPD_CLIENT_REVISION, WPD_CONTENT_TYPE_FOLDER,
+    WPD_DEVICE_FRIENDLY_NAME, WPD_DEVICE_MODEL, WPD_DEVICE_OBJECT_ID, WPD_DEVICE_PROTOCOL,
+    WPD_DEVICE_SERIAL_NUMBER, WPD_DEVICE_TYPE, WPD_DEVICE_TYPE_CAMERA,
+    WPD_DEVICE_TYPE_MEDIA_PLAYER, WPD_DEVICE_TYPE_PHONE, WPD_DEVICE_TYPE_VIDEO,
+    WPD_FUNCTIONAL_CATEGORY_STORAGE, WPD_FUNCTIONAL_OBJECT_CATEGORY, WPD_MEDIA_DURATION,
+    WPD_MEDIA_HEIGHT, WPD_MEDIA_WIDTH, WPD_OBJECT_CONTENT_TYPE, WPD_OBJECT_DATE_CREATED,
+    WPD_OBJECT_DATE_MODIFIED, WPD_OBJECT_NAME, WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_SIZE,
+    WPD_RESOURCE_DEFAULT, WPD_RESOURCE_THUMBNAIL,
 };
-use windows::Win32::Foundation::GENERIC_READ;
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream,
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
-use windows::Win32::System::Variant::{VT_BSTR, VT_DATE, VT_FILETIME, VT_LPWSTR};
+use windows::Win32::System::Variant::{VT_BSTR, VT_DATE, VT_ERROR, VT_FILETIME, VT_LPWSTR};
 
 use crate::device::transport::{classify_media_extension, is_excluded_media_path, make_media_id};
 use crate::models::{DeviceConnectionState, DeviceInfo, MediaItem, MediaType, TransportMode};
@@ -33,6 +35,7 @@ const WPD_TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
 const WPD_THUMBNAIL_CHUNK_BYTES: usize = 64 * 1024;
 const WPD_THUMBNAIL_MAX_BYTES: usize = 16 * 1024 * 1024;
 const WPD_ENUM_BATCH_SIZE: usize = 64;
+const WPD_SCAN_BATCH_SIZE: usize = 30;
 const TARGET_MEDIA_FOLDERS: &[&str] = &["dcim", "pictures", "movies", "download"];
 
 enum WpdRequest {
@@ -42,13 +45,18 @@ enum WpdRequest {
     ScanMedia {
         pnp_id: String,
         serial: String,
-        progress_tx: tokio_mpsc::UnboundedSender<(usize, String)>,
+        batch_tx: tokio_mpsc::UnboundedSender<(Vec<MediaItem>, usize, String)>,
         reply: oneshot::Sender<Result<Vec<MediaItem>, String>>,
     },
     PullFile {
         pnp_id: String,
         object_id: String,
         dest_path: PathBuf,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    DeleteFile {
+        pnp_id: String,
+        object_id: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
     ExtractThumbnail {
@@ -98,32 +106,32 @@ impl WpdClient {
         &self,
         pnp_id: &str,
         serial: &str,
-        on_progress: F,
+        on_batch: F,
     ) -> Result<Vec<MediaItem>, String>
     where
-        F: Fn(usize, &str) + Send + Sync,
+        F: Fn(Vec<MediaItem>, usize, &str) + Send + Sync,
     {
         let (reply_tx, mut reply_rx) = oneshot::channel();
-        let (progress_tx, mut progress_rx) = tokio_mpsc::unbounded_channel();
+        let (batch_tx, mut batch_rx) = tokio_mpsc::unbounded_channel();
         self.send_request(WpdRequest::ScanMedia {
             pnp_id: pnp_id.to_string(),
             serial: serial.to_string(),
-            progress_tx,
+            batch_tx,
             reply: reply_tx,
         })?;
 
-        let mut prog_open = true;
+        let mut batches_open = true;
         loop {
             tokio::select! {
-                maybe_prog = progress_rx.recv(), if prog_open => {
-                    match maybe_prog {
-                        Some((count, folder)) => on_progress(count, &folder),
-                        None => prog_open = false,
+                maybe_batch = batch_rx.recv(), if batches_open => {
+                    match maybe_batch {
+                        Some((batch, count, folder)) => on_batch(batch, count, &folder),
+                        None => batches_open = false,
                     }
                 }
                 res = &mut reply_rx => {
-                    while let Ok((count, folder)) = progress_rx.try_recv() {
-                        on_progress(count, &folder);
+                    while let Ok((batch, count, folder)) = batch_rx.try_recv() {
+                        on_batch(batch, count, &folder);
                     }
                     return res.map_err(|_| "WPD STA worker dropped scan_media reply".to_string())?;
                 }
@@ -147,6 +155,18 @@ impl WpdClient {
         reply_rx
             .await
             .map_err(|_| "WPD STA worker dropped pull_file reply".to_string())?
+    }
+
+    pub async fn delete_file(&self, pnp_id: &str, object_id: &str) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_request(WpdRequest::DeleteFile {
+            pnp_id: pnp_id.to_string(),
+            object_id: object_id.to_string(),
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .await
+            .map_err(|_| "WPD STA worker dropped delete_file reply".to_string())?
     }
 
     pub async fn extract_thumbnail(
@@ -227,6 +247,10 @@ struct OpenWpdDevice(IPortableDevice);
 
 impl OpenWpdDevice {
     fn open(pnp_id: &str) -> Result<Self, String> {
+        Self::open_with_access(pnp_id, GENERIC_READ.0)
+    }
+
+    fn open_with_access(pnp_id: &str, desired_access: u32) -> Result<Self, String> {
         // SAFETY: COM STA is initialized on this worker thread.
         let client_info: IPortableDeviceValues =
             unsafe { CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER) }
@@ -247,9 +271,8 @@ impl OpenWpdDevice {
             client_info
                 .SetUnsignedIntegerValue(&WPD_CLIENT_REVISION, 0)
                 .map_err(|e| format!("SetUnsignedIntegerValue(REVISION) failed: {e}"))?;
-            // Enforce strictly read-only WPD device access.
             client_info
-                .SetUnsignedIntegerValue(&WPD_CLIENT_DESIRED_ACCESS, GENERIC_READ.0)
+                .SetUnsignedIntegerValue(&WPD_CLIENT_DESIRED_ACCESS, desired_access)
                 .map_err(|e| format!("SetUnsignedIntegerValue(DESIRED_ACCESS) failed: {e}"))?;
         }
 
@@ -300,6 +323,9 @@ fn run_wpd_sta_worker(rx: mpsc::Receiver<WpdRequest>) {
                 WpdRequest::PullFile { reply, .. } => {
                     let _ = reply.send(Err(init_err.clone()));
                 }
+                WpdRequest::DeleteFile { reply, .. } => {
+                    let _ = reply.send(Err(init_err.clone()));
+                }
                 WpdRequest::ExtractThumbnail { reply, .. } => {
                     let _ = reply.send(Err(init_err.clone()));
                 }
@@ -314,11 +340,11 @@ fn run_wpd_sta_worker(rx: mpsc::Receiver<WpdRequest>) {
             WpdRequest::ScanMedia {
                 pnp_id,
                 serial,
-                progress_tx,
+                batch_tx,
                 reply,
             } => {
-                let res = sta_scan_media(&pnp_id, &serial, |count, folder| {
-                    let _ = progress_tx.send((count, folder.to_string()));
+                let res = sta_scan_media(&pnp_id, &serial, |batch, count, folder| {
+                    let _ = batch_tx.send((batch, count, folder.to_string()));
                 });
                 let _ = reply.send(res);
             }
@@ -329,6 +355,13 @@ fn run_wpd_sta_worker(rx: mpsc::Receiver<WpdRequest>) {
                 reply,
             } => {
                 let _ = reply.send(sta_pull_file(&pnp_id, &object_id, &dest_path));
+            }
+            WpdRequest::DeleteFile {
+                pnp_id,
+                object_id,
+                reply,
+            } => {
+                let _ = reply.send(sta_delete_file(&pnp_id, &object_id));
             }
             WpdRequest::ExtractThumbnail {
                 pnp_id,
@@ -723,9 +756,9 @@ fn sta_list_devices() -> Result<Vec<DeviceInfo>, String> {
     Ok(devices)
 }
 
-fn sta_scan_media<F>(pnp_id: &str, serial: &str, mut on_progress: F) -> Result<Vec<MediaItem>, String>
+fn sta_scan_media<F>(pnp_id: &str, serial: &str, mut on_batch: F) -> Result<Vec<MediaItem>, String>
 where
-    F: FnMut(usize, &str),
+    F: FnMut(Vec<MediaItem>, usize, &str),
 {
     let open_dev = OpenWpdDevice::open(pnp_id)?;
     let content = open_dev.content()?;
@@ -746,6 +779,7 @@ where
     ])?;
 
     let mut items = Vec::new();
+    let mut pending_batch = Vec::with_capacity(WPD_SCAN_BATCH_SIZE);
     for (storage_id, storage_name) in storage_roots {
         let Ok(top_children) = enum_child_object_ids(&content, &storage_id) else {
             continue;
@@ -770,7 +804,7 @@ where
                 .any(|target| folder_name.eq_ignore_ascii_case(target))
             {
                 let logical_path = format!("{storage_name}/{folder_name}");
-                on_progress(items.len(), &folder_name);
+                on_batch(Vec::new(), items.len(), &folder_name);
                 traverse_wpd_folder(
                     &content,
                     &properties,
@@ -780,10 +814,18 @@ where
                     &logical_path,
                     serial,
                     &mut items,
-                    &mut on_progress,
+                    &mut pending_batch,
+                    &mut on_batch,
                 );
+                if !pending_batch.is_empty() {
+                    on_batch(std::mem::take(&mut pending_batch), items.len(), &folder_name);
+                }
             }
         }
+    }
+
+    if !pending_batch.is_empty() {
+        on_batch(std::mem::take(&mut pending_batch), items.len(), "Complete");
     }
 
     items.sort_by(|a, b| {
@@ -791,7 +833,7 @@ where
             .cmp(&a.modified_epoch)
             .then_with(|| a.filename.cmp(&b.filename))
     });
-    on_progress(items.len(), "Complete");
+    on_batch(Vec::new(), items.len(), "Complete");
     Ok(items)
 }
 
@@ -805,9 +847,10 @@ fn traverse_wpd_folder<F>(
     logical_dir: &str,
     serial: &str,
     items: &mut Vec<MediaItem>,
-    on_progress: &mut F,
+    pending_batch: &mut Vec<MediaItem>,
+    on_batch: &mut F,
 ) where
-    F: FnMut(usize, &str),
+    F: FnMut(Vec<MediaItem>, usize, &str),
 {
     if is_excluded_media_path(logical_dir) {
         return;
@@ -835,7 +878,10 @@ fn traverse_wpd_folder<F>(
             let sub_name = obj_name.unwrap_or_else(|| filename.clone());
             let sub_logical = format!("{logical_dir}/{sub_name}");
             if !is_excluded_media_path(&sub_logical) {
-                on_progress(items.len(), &sub_name);
+                if !pending_batch.is_empty() {
+                    on_batch(std::mem::take(pending_batch), items.len(), folder_name);
+                }
+                on_batch(Vec::new(), items.len(), &sub_name);
                 traverse_wpd_folder(
                     content,
                     properties,
@@ -845,7 +891,8 @@ fn traverse_wpd_folder<F>(
                     &sub_logical,
                     serial,
                     items,
-                    on_progress,
+                    pending_batch,
+                    on_batch,
                 );
             }
             continue;
@@ -878,7 +925,7 @@ fn traverse_wpd_folder<F>(
             folder_name.to_string()
         };
 
-        items.push(MediaItem {
+        let item = MediaItem {
             id: make_media_id(serial, &object_id),
             device_serial: serial.to_string(),
             transport: TransportMode::Mtp,
@@ -892,10 +939,12 @@ fn traverse_wpd_folder<F>(
             duration_ms,
             width,
             height,
-        });
+        };
+        items.push(item.clone());
+        pending_batch.push(item);
 
-        if items.len() % 25 == 0 {
-            on_progress(items.len(), folder_name);
+        if pending_batch.len() >= WPD_SCAN_BATCH_SIZE {
+            on_batch(std::mem::take(pending_batch), items.len(), folder_name);
         }
     }
 }
@@ -977,6 +1026,79 @@ fn sta_pull_file(pnp_id: &str, object_id: &str, dest_path: &Path) -> Result<(), 
     }
 
     write_res
+}
+
+fn build_wpd_object_id_collection(
+    object_id: &str,
+) -> Result<IPortableDevicePropVariantCollection, String> {
+    // SAFETY: COM STA is initialized on this worker thread.
+    let ids: IPortableDevicePropVariantCollection = unsafe {
+        CoCreateInstance(
+            &PortableDevicePropVariantCollection,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+    }
+    .map_err(|e| format!("CoCreateInstance(PortableDevicePropVariantCollection) failed: {e}"))?;
+
+    let pv = PROPVARIANT::from(object_id);
+    // SAFETY: `pv` is a valid owned `PROPVARIANT` for this call, then converted to `VT_LPWSTR`.
+    unsafe {
+        ids.Add(&pv)
+            .map_err(|e| format!("IPortableDevicePropVariantCollection::Add failed: {e}"))?;
+        ids.ChangeType(VT_LPWSTR.0).map_err(|e| {
+            format!("IPortableDevicePropVariantCollection::ChangeType(VT_LPWSTR) failed: {e}")
+        })?;
+    }
+
+    Ok(ids)
+}
+
+fn sta_delete_file(pnp_id: &str, object_id: &str) -> Result<(), String> {
+    if object_id.trim().is_empty() {
+        return Err("WPD object ID must not be empty.".to_string());
+    }
+
+    // Only open with read+write access inside `sta_delete_file`.
+    let open_dev = OpenWpdDevice::open_with_access(pnp_id, GENERIC_READ.0 | GENERIC_WRITE.0)?;
+    let content = open_dev.content()?;
+    let ids = build_wpd_object_id_collection(object_id)?;
+
+    let mut results: Option<IPortableDevicePropVariantCollection> = None;
+    // SAFETY: `ids` is a valid COM collection on this STA thread and `results` is a valid out pointer.
+    unsafe {
+        content.Delete(
+            PORTABLE_DEVICE_DELETE_NO_RECURSION.0 as u32,
+            &ids,
+            &mut results,
+        )
+    }
+    .map_err(|e| format!("IPortableDeviceContent::Delete({object_id}) failed: {e}"))?;
+
+    if let Some(res_col) = results {
+        let mut count: u32 = 0;
+        if unsafe { res_col.GetCount(&mut count) }.is_ok() {
+            for idx in 0..count {
+                let mut pv = PROPVARIANT::default();
+                if unsafe { res_col.GetAt(idx, &mut pv) }.is_ok() {
+                    // SAFETY: Inspects active `vt` discriminant before reading `scode`.
+                    unsafe {
+                        let inner = &pv.as_raw().Anonymous.Anonymous;
+                        if inner.vt == VT_ERROR.0 {
+                            let hr = windows::core::HRESULT(inner.Anonymous.scode);
+                            if hr.is_err() {
+                                return Err(format!(
+                                    "IPortableDeviceContent::Delete({object_id}) failed: {hr:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn sta_extract_thumbnail(pnp_id: &str, object_id: &str) -> Result<Option<Vec<u8>>, String> {
@@ -1130,5 +1252,16 @@ mod tests {
         let client = WpdClient::new();
         let res = client.list_devices().await;
         assert!(res.is_ok(), "WpdClient::list_devices failed: {res:?}");
+    }
+
+    #[test]
+    fn test_build_wpd_object_id_collection_populates_vt_lpwstr() {
+        let _com = ComApartmentGuard::init_sta().expect("init STA for test");
+        let ids = build_wpd_object_id_collection("o12345").expect("build object id collection");
+        let mut count: u32 = 0;
+        unsafe { ids.GetCount(&mut count) }.expect("GetCount");
+        assert_eq!(count, 1);
+        let vt = unsafe { ids.GetType() }.expect("GetType");
+        assert_eq!(vt, VT_LPWSTR.0);
     }
 }
