@@ -1,0 +1,21 @@
+# Dependencies and build outputs
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# Planning / local session artifacts
+.superpowers/
+
+# Runtime databases, encrypted tokens, and OAuth secrets
+*.db
+*.db-wal
+*.db-shm
+*.dpapi
+client_secret*.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.env
+.env.*

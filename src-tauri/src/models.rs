@@ -1,0 +1,303 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransportMode {
+    Adb,
+    Mtp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeviceConnectionState {
+    Disconnected,
+    Unauthorized,
+    Offline,
+    Connected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    pub id: String,
+    pub serial: String,
+    pub model: String,
+    pub transport: TransportMode,
+    pub state: DeviceConnectionState,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MediaType {
+    Photo,
+    Video,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaItem {
+    pub id: String,
+    pub device_serial: String,
+    pub transport: TransportMode,
+    pub device_path: String,
+    pub filename: String,
+    pub album: String,
+    pub media_type: MediaType,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub modified_epoch: i64,
+    pub duration_ms: Option<u64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Destination {
+    pub id: String,
+    pub folder_id: String,
+    pub drive_name: String,
+    pub custom_label: Option<String>,
+    pub url: String,
+    pub is_shared_drive: bool,
+    pub pinned: bool,
+    pub last_used_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransferState {
+    Queued,
+    Staging,
+    Uploading,
+    Paused,
+    Verifying,
+    Completed,
+    Skipped,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferTask {
+    pub id: String,
+    pub device_serial: String,
+    pub transport: TransportMode,
+    pub device_path: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub total_bytes: u64,
+    pub staged_path: Option<String>,
+    pub destination_folder_id: String,
+    pub destination_name: String,
+    pub session_uri: Option<String>,
+    pub bytes_uploaded: u64,
+    pub drive_file_id: Option<String>,
+    pub state: TransferState,
+    pub error_message: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferProgressEvent {
+    pub task_id: String,
+    pub state: TransferState,
+    pub bytes_uploaded: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    pub eta_seconds: Option<u64>,
+    pub error_message: Option<String>,
+    pub drive_file_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanProgressEvent {
+    pub scanned: usize,
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStatus {
+    pub configured: bool,
+    pub signed_in: bool,
+    pub email: Option<String>,
+    pub name: Option<String>,
+    pub client_id_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedFolder {
+    pub folder_id: String,
+    pub name: String,
+    pub web_view_link: Option<String>,
+    pub is_shared_drive: bool,
+    pub can_add_children: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub adb_path: Option<String>,
+    pub ffmpeg_path: Option<String>,
+    pub staging_dir: Option<String>,
+    pub max_concurrency: u8,
+    pub skip_duplicates: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            adb_path: None,
+            ffmpeg_path: None,
+            staging_dir: None,
+            max_concurrency: 2,
+            skip_duplicates: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolStatus {
+    pub adb_found: bool,
+    pub adb_path: Option<String>,
+    pub ffmpeg_found: bool,
+    pub ffmpeg_path: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_models_camel_case_serialization() {
+        let device = DeviceInfo {
+            id: "dev-1".to_string(),
+            serial: "R5CR123ABC".to_string(),
+            model: "Pixel 9 Pro".to_string(),
+            transport: TransportMode::Adb,
+            state: DeviceConnectionState::Connected,
+            message: Some("USB debugging active".to_string()),
+        };
+        let device_json = serde_json::to_value(&device).expect("serialize DeviceInfo");
+        let device_obj = device_json.as_object().expect("DeviceInfo JSON object");
+        assert_eq!(device_obj.get("id").and_then(|v| v.as_str()), Some("dev-1"));
+        assert_eq!(device_obj.get("serial").and_then(|v| v.as_str()), Some("R5CR123ABC"));
+        assert_eq!(device_obj.get("model").and_then(|v| v.as_str()), Some("Pixel 9 Pro"));
+        assert_eq!(device_obj.get("transport").and_then(|v| v.as_str()), Some("adb"));
+        assert_eq!(device_obj.get("state").and_then(|v| v.as_str()), Some("connected"));
+        assert_eq!(
+            device_obj.get("message").and_then(|v| v.as_str()),
+            Some("USB debugging active")
+        );
+
+        let media = MediaItem {
+            id: "media-1".to_string(),
+            device_serial: "R5CR123ABC".to_string(),
+            transport: TransportMode::Mtp,
+            device_path: "/sdcard/DCIM/Camera/clip.mp4".to_string(),
+            filename: "clip.mp4".to_string(),
+            album: "Camera".to_string(),
+            media_type: MediaType::Video,
+            mime_type: "video/mp4".to_string(),
+            size_bytes: 1_048_576,
+            modified_epoch: 1_760_000_000,
+            duration_ms: Some(12_500),
+            width: Some(3840),
+            height: Some(2160),
+        };
+        let media_json = serde_json::to_value(&media).expect("serialize MediaItem");
+        let media_obj = media_json.as_object().expect("MediaItem JSON object");
+        assert!(media_obj.contains_key("deviceSerial"));
+        assert!(media_obj.contains_key("devicePath"));
+        assert!(media_obj.contains_key("mediaType"));
+        assert!(media_obj.contains_key("mimeType"));
+        assert!(media_obj.contains_key("sizeBytes"));
+        assert!(media_obj.contains_key("modifiedEpoch"));
+        assert!(media_obj.contains_key("durationMs"));
+        assert_eq!(media_obj.get("transport").and_then(|v| v.as_str()), Some("mtp"));
+        assert_eq!(media_obj.get("mediaType").and_then(|v| v.as_str()), Some("video"));
+
+        let task = TransferTask {
+            id: "task-1".to_string(),
+            device_serial: "R5CR123ABC".to_string(),
+            transport: TransportMode::Adb,
+            device_path: "/sdcard/DCIM/Camera/clip.mp4".to_string(),
+            filename: "clip.mp4".to_string(),
+            mime_type: "video/mp4".to_string(),
+            total_bytes: 1_048_576,
+            staged_path: Some("C:\\staging\\clip.mp4".to_string()),
+            destination_folder_id: "1AbC_folder".to_string(),
+            destination_name: "Camera Roll".to_string(),
+            session_uri: Some("https://www.googleapis.com/upload/drive/v3/files?upload_id=abc".to_string()),
+            bytes_uploaded: 262_144,
+            drive_file_id: None,
+            state: TransferState::Uploading,
+            error_message: None,
+            created_at: 1_760_000_001,
+            updated_at: 1_760_000_002,
+        };
+        let task_json = serde_json::to_value(&task).expect("serialize TransferTask");
+        let task_obj = task_json.as_object().expect("TransferTask JSON object");
+        assert!(task_obj.contains_key("deviceSerial"));
+        assert!(task_obj.contains_key("devicePath"));
+        assert!(task_obj.contains_key("mimeType"));
+        assert!(task_obj.contains_key("totalBytes"));
+        assert!(task_obj.contains_key("stagedPath"));
+        assert!(task_obj.contains_key("destinationFolderId"));
+        assert!(task_obj.contains_key("destinationName"));
+        assert!(task_obj.contains_key("sessionUri"));
+        assert!(task_obj.contains_key("bytesUploaded"));
+        assert!(task_obj.contains_key("driveFileId"));
+        assert!(task_obj.contains_key("errorMessage"));
+        assert!(task_obj.contains_key("createdAt"));
+        assert!(task_obj.contains_key("updatedAt"));
+        assert_eq!(task_obj.get("state").and_then(|v| v.as_str()), Some("uploading"));
+
+        let progress = TransferProgressEvent {
+            task_id: "task-1".to_string(),
+            state: TransferState::Verifying,
+            bytes_uploaded: 1_048_576,
+            total_bytes: 1_048_576,
+            speed_bps: 52_428_800,
+            eta_seconds: Some(0),
+            error_message: None,
+            drive_file_id: Some("drive-file-99".to_string()),
+        };
+        let progress_json =
+            serde_json::to_value(&progress).expect("serialize TransferProgressEvent");
+        let progress_obj = progress_json
+            .as_object()
+            .expect("TransferProgressEvent JSON object");
+        assert!(progress_obj.contains_key("taskId"));
+        assert!(progress_obj.contains_key("bytesUploaded"));
+        assert!(progress_obj.contains_key("totalBytes"));
+        assert!(progress_obj.contains_key("speedBps"));
+        assert!(progress_obj.contains_key("etaSeconds"));
+        assert!(progress_obj.contains_key("errorMessage"));
+        assert!(progress_obj.contains_key("driveFileId"));
+        assert_eq!(progress_obj.get("state").and_then(|v| v.as_str()), Some("verifying"));
+
+        // Round-trip deserialization check
+        let decoded_device: DeviceInfo =
+            serde_json::from_value(device_json).expect("deserialize DeviceInfo");
+        assert_eq!(decoded_device, device);
+        let decoded_media: MediaItem =
+            serde_json::from_value(media_json).expect("deserialize MediaItem");
+        assert_eq!(decoded_media, media);
+        let decoded_task: TransferTask =
+            serde_json::from_value(task_json).expect("deserialize TransferTask");
+        assert_eq!(decoded_task, task);
+        let decoded_progress: TransferProgressEvent =
+            serde_json::from_value(progress_json).expect("deserialize TransferProgressEvent");
+        assert_eq!(decoded_progress, progress);
+    }
+}

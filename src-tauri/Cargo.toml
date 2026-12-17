@@ -1,0 +1,47 @@
+[package]
+name = "cabledrive"
+version = "0.1.0"
+description = "Read-only Android USB media browser and resumable Google Drive uploader"
+authors = ["Jhems Robert B. Reduta"]
+edition = "2021"
+
+[lib]
+name = "cabledrive_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-notification = "2"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+url = "2"
+rand = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+  "Win32_System_Memory",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+  "Win32_Devices_PortableDevices",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_Storage_FileSystem",
+] }
