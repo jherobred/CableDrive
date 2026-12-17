@@ -1,6 +1,8 @@
 use std::fmt;
+use std::future::Future;
 use std::io::SeekFrom;
 use std::path::Path;
+use std::pin::Pin;
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE};
@@ -54,17 +56,23 @@ struct DriveUploadCompleteResponse {
 }
 
 struct UploadTarget<'a> {
-    access_token: &'a str,
     folder_id: &'a str,
     filename: &'a str,
     mime_type: &'a str,
     total_bytes: u64,
 }
 
+enum InternalErr {
+    Unauthorized(String),
+    Retryable(String),
+    Fatal(String),
+}
+
 enum PutOutcome {
     Completed(String),
     Incomplete(u64),
     SessionExpired,
+    Unauthorized(String),
     Retryable(String),
     Fatal(String),
 }
@@ -132,21 +140,25 @@ impl ResumableUploader {
         total_bytes: u64,
     ) -> Result<String, String> {
         let target = UploadTarget {
-            access_token,
             folder_id,
             filename,
             mime_type,
             total_bytes,
         };
-        self.start_session_internal(&target)
+        self.start_session_internal(access_token, &target)
             .await
-            .map_err(|(_, msg)| msg)
+            .map_err(|err| match err {
+                InternalErr::Unauthorized(msg)
+                | InternalErr::Retryable(msg)
+                | InternalErr::Fatal(msg) => msg,
+            })
     }
 
     async fn start_session_internal(
         &self,
+        access_token: &str,
         target: &UploadTarget<'_>,
-    ) -> Result<String, (bool, String)> {
+    ) -> Result<String, InternalErr> {
         let url = format!(
             "{}/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true",
             self.base_url
@@ -159,46 +171,44 @@ impl ResumableUploader {
         let resp = self
             .http
             .post(&url)
-            .bearer_auth(target.access_token)
+            .bearer_auth(access_token)
             .header(CONTENT_TYPE, "application/json; charset=UTF-8")
             .header("X-Upload-Content-Type", target.mime_type)
             .header("X-Upload-Content-Length", target.total_bytes.to_string())
             .json(&body)
             .send()
             .await
-            .map_err(|e| (true, format!("Failed to reach Google Drive to start upload: {e}")))?;
+            .map_err(|e| {
+                InternalErr::Retryable(format!("Failed to reach Google Drive to start upload: {e}"))
+            })?;
 
         let status = resp.status();
         if !status.is_success() {
             let err_body = resp.text().await.unwrap_or_default();
-            return Err((
-                is_retryable_status(status),
-                format_drive_http_error("start upload session", status, &err_body),
-            ));
+            let msg = format_drive_http_error("start upload session", status, &err_body);
+            return Err(classify_http_err(status, msg));
         }
 
         let raw_location = resp
             .headers()
             .get(LOCATION)
             .ok_or_else(|| {
-                (
-                    false,
+                InternalErr::Fatal(
                     "Google Drive did not return a resumable upload Location header.".to_string(),
                 )
             })?
             .to_str()
-            .map_err(|e| (false, format!("Invalid Location header encoding: {e}")))?
+            .map_err(|e| InternalErr::Fatal(format!("Invalid Location header encoding: {e}")))?
             .trim();
 
         if raw_location.is_empty() {
-            return Err((
-                false,
+            return Err(InternalErr::Fatal(
                 "Google Drive returned an empty resumable upload Location header.".to_string(),
             ));
         }
 
         self.resolve_session_url(raw_location)
-            .map_err(|msg| (false, msg))
+            .map_err(InternalErr::Fatal)
     }
 
     fn resolve_session_url(&self, location: &str) -> Result<String, String> {
@@ -218,7 +228,11 @@ impl ResumableUploader {
     ) -> Result<ResumeStatus, String> {
         self.query_offset_internal(access_token, session_uri, total_bytes)
             .await
-            .map_err(|(_, msg)| msg)
+            .map_err(|err| match err {
+                InternalErr::Unauthorized(msg)
+                | InternalErr::Retryable(msg)
+                | InternalErr::Fatal(msg) => msg,
+            })
     }
 
     async fn query_offset_internal(
@@ -226,7 +240,7 @@ impl ResumableUploader {
         access_token: &str,
         session_uri: &str,
         total_bytes: u64,
-    ) -> Result<ResumeStatus, (bool, String)> {
+    ) -> Result<ResumeStatus, InternalErr> {
         let resp = self
             .http
             .put(session_uri)
@@ -236,25 +250,26 @@ impl ResumableUploader {
             .body(Vec::<u8>::new())
             .send()
             .await
-            .map_err(|e| (true, format!("Failed to query Google Drive upload offset: {e}")))?;
+            .map_err(|e| {
+                InternalErr::Retryable(format!("Failed to query Google Drive upload offset: {e}"))
+            })?;
 
         let status = resp.status();
         if status.as_u16() == 308 {
             let range_header = match resp.headers().get(RANGE) {
-                Some(val) => Some(
-                    val.to_str()
-                        .map_err(|e| (false, format!("Invalid Range header encoding: {e}")))?,
-                ),
+                Some(val) => Some(val.to_str().map_err(|e| {
+                    InternalErr::Fatal(format!("Invalid Range header encoding: {e}"))
+                })?),
                 None => None,
             };
-            let next = parse_range_next_offset(range_header).map_err(|e| (false, e))?;
+            let next = parse_range_next_offset(range_header).map_err(InternalErr::Fatal)?;
             return Ok(ResumeStatus::Offset(next));
         }
 
         if status == StatusCode::OK || status == StatusCode::CREATED {
             let file_id = parse_completed_file_id(resp)
                 .await
-                .map_err(|msg| (false, msg))?;
+                .map_err(InternalErr::Fatal)?;
             return Ok(ResumeStatus::Completed(file_id));
         }
 
@@ -263,10 +278,8 @@ impl ResumableUploader {
         }
 
         let err_body = resp.text().await.unwrap_or_default();
-        Err((
-            is_retryable_status(status),
-            format_drive_http_error("query upload offset", status, &err_body),
-        ))
+        let msg = format_drive_http_error("query upload offset", status, &err_body);
+        Err(classify_http_err(status, msg))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -279,11 +292,50 @@ impl ResumableUploader {
         file_path: &Path,
         total_bytes: u64,
         existing_session_uri: Option<String>,
+        check_control: FCheck,
+        on_session: FSession,
+        on_progress: FProgress,
+    ) -> Result<String, TransferError>
+    where
+        FCheck: FnMut() -> UploadControl,
+        FSession: FnMut(&str),
+        FProgress: FnMut(u64),
+    {
+        let static_token = access_token.to_string();
+        self.upload_file_resumable_with_auth(
+            folder_id,
+            filename,
+            mime_type,
+            file_path,
+            total_bytes,
+            existing_session_uri,
+            move |_| {
+                let tok = static_token.clone();
+                Box::pin(async move { Ok(tok) })
+            },
+            check_control,
+            on_session,
+            on_progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_file_resumable_with_auth<FToken, FCheck, FSession, FProgress>(
+        &self,
+        folder_id: &str,
+        filename: &str,
+        mime_type: &str,
+        file_path: &Path,
+        total_bytes: u64,
+        existing_session_uri: Option<String>,
+        mut get_token: FToken,
         mut check_control: FCheck,
         mut on_session: FSession,
         mut on_progress: FProgress,
     ) -> Result<String, TransferError>
     where
+        FToken: FnMut(bool) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>,
         FCheck: FnMut() -> UploadControl,
         FSession: FnMut(&str),
         FProgress: FnMut(u64),
@@ -291,7 +343,6 @@ impl ResumableUploader {
         check_control_or_err(&mut check_control)?;
 
         let target = UploadTarget {
-            access_token,
             folder_id,
             filename,
             mime_type,
@@ -301,7 +352,7 @@ impl ResumableUploader {
         let (mut session_uri, mut offset) = match existing_session_uri {
             Some(uri) => {
                 match self
-                    .query_offset_with_retry(access_token, &uri, total_bytes, &mut check_control)
+                    .query_offset_with_retry(&uri, total_bytes, &mut get_token, &mut check_control)
                     .await?
                 {
                     ResumeStatus::Completed(id) => {
@@ -319,7 +370,7 @@ impl ResumableUploader {
                     }
                     ResumeStatus::Expired => {
                         let new_uri = self
-                            .start_session_with_retry(&target, &mut check_control)
+                            .start_session_with_retry(&target, &mut get_token, &mut check_control)
                             .await?;
                         on_session(&new_uri);
                         on_progress(0);
@@ -329,7 +380,7 @@ impl ResumableUploader {
             }
             None => {
                 let new_uri = self
-                    .start_session_with_retry(&target, &mut check_control)
+                    .start_session_with_retry(&target, &mut get_token, &mut check_control)
                     .await?;
                 on_session(&new_uri);
                 (new_uri, 0)
@@ -341,6 +392,7 @@ impl ResumableUploader {
                 .upload_zero_byte_file(
                     &target,
                     &mut session_uri,
+                    &mut get_token,
                     &mut check_control,
                     &mut on_session,
                     &mut on_progress,
@@ -358,9 +410,16 @@ impl ResumableUploader {
         let chunk_size = chunk_size_for(total_bytes);
         let mut retry_attempt: u32 = 0;
         let mut recreate_count: u32 = 0;
+        let mut did_401_refresh = false;
+        let mut override_token: Option<String> = None;
 
         while offset < total_bytes {
             check_control_or_err(&mut check_control)?;
+
+            let current_token = match override_token.take() {
+                Some(tok) => tok,
+                None => resolve_token(&mut get_token, false).await?,
+            };
 
             let remaining = total_bytes - offset;
             let len = (chunk_size as u64).min(remaining) as usize;
@@ -383,7 +442,7 @@ impl ResumableUploader {
             let content_range = format!("bytes {offset}-{end_byte}/{total_bytes}");
 
             match self
-                .send_chunk_put(access_token, &session_uri, Some(&content_range), buf)
+                .send_chunk_put(&current_token, &session_uri, Some(&content_range), buf)
                 .await
             {
                 PutOutcome::Completed(file_id) => {
@@ -404,10 +463,23 @@ impl ResumableUploader {
                 PutOutcome::Incomplete(next_offset) if next_offset > offset => {
                     offset = next_offset;
                     retry_attempt = 0;
+                    did_401_refresh = false;
                     on_progress(offset);
+                }
+                PutOutcome::Unauthorized(err_msg) => {
+                    if did_401_refresh {
+                        return Err(TransferError::Failed(err_msg));
+                    }
+                    did_401_refresh = true;
+                    let refreshed = resolve_token(&mut get_token, true).await?;
+                    if refreshed == current_token {
+                        return Err(TransferError::Failed(err_msg));
+                    }
+                    override_token = Some(refreshed);
                 }
                 PutOutcome::SessionExpired => {
                     retry_attempt += 1;
+                    did_401_refresh = false;
                     if retry_attempt > MAX_RETRIES {
                         return Err(TransferError::Failed(
                             "Google Drive upload session expired repeatedly.".to_string(),
@@ -417,6 +489,7 @@ impl ResumableUploader {
                         .recreate_session(
                             &target,
                             &mut recreate_count,
+                            &mut get_token,
                             &mut check_control,
                             &mut on_session,
                             &mut on_progress,
@@ -430,6 +503,7 @@ impl ResumableUploader {
                         _ => "Upload stalled with no byte progress after maximum retries."
                             .to_string(),
                     };
+                    did_401_refresh = false;
                     match self
                         .recover_after_transient(
                             &target,
@@ -438,6 +512,7 @@ impl ResumableUploader {
                             &mut retry_attempt,
                             &mut recreate_count,
                             err_msg,
+                            &mut get_token,
                             &mut check_control,
                             &mut on_session,
                             &mut on_progress,
@@ -478,11 +553,11 @@ impl ResumableUploader {
         folder_id: &str,
         filename: &str,
         mime_type: &str,
-        mut reader: R,
+        reader: R,
         total_bytes: u64,
-        mut check_control: FCheck,
-        mut on_session: FSession,
-        mut on_progress: FProgress,
+        check_control: FCheck,
+        on_session: FSession,
+        on_progress: FProgress,
     ) -> Result<String, TransferError>
     where
         R: AsyncRead + Unpin,
@@ -490,10 +565,47 @@ impl ResumableUploader {
         FSession: FnMut(&str),
         FProgress: FnMut(u64),
     {
+        let static_token = access_token.to_string();
+        self.upload_stream_resumable_with_auth(
+            folder_id,
+            filename,
+            mime_type,
+            reader,
+            total_bytes,
+            move |_| {
+                let tok = static_token.clone();
+                Box::pin(async move { Ok(tok) })
+            },
+            check_control,
+            on_session,
+            on_progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_stream_resumable_with_auth<R, FToken, FCheck, FSession, FProgress>(
+        &self,
+        folder_id: &str,
+        filename: &str,
+        mime_type: &str,
+        mut reader: R,
+        total_bytes: u64,
+        mut get_token: FToken,
+        mut check_control: FCheck,
+        mut on_session: FSession,
+        mut on_progress: FProgress,
+    ) -> Result<String, TransferError>
+    where
+        R: AsyncRead + Unpin,
+        FToken: FnMut(bool) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>,
+        FCheck: FnMut() -> UploadControl,
+        FSession: FnMut(&str),
+        FProgress: FnMut(u64),
+    {
         check_control_or_err(&mut check_control)?;
 
         let target = UploadTarget {
-            access_token,
             folder_id,
             filename,
             mime_type,
@@ -501,7 +613,7 @@ impl ResumableUploader {
         };
 
         let mut session_uri = self
-            .start_session_with_retry(&target, &mut check_control)
+            .start_session_with_retry(&target, &mut get_token, &mut check_control)
             .await?;
         on_session(&session_uri);
 
@@ -510,6 +622,7 @@ impl ResumableUploader {
                 .upload_zero_byte_file(
                     &target,
                     &mut session_uri,
+                    &mut get_token,
                     &mut check_control,
                     &mut on_session,
                     &mut on_progress,
@@ -520,6 +633,8 @@ impl ResumableUploader {
         let mut offset: u64 = 0;
         let mut retry_attempt: u32 = 0;
         let mut recreate_count: u32 = 0;
+        let mut did_401_refresh = false;
+        let mut override_token: Option<String> = None;
 
         while offset < total_bytes {
             check_control_or_err(&mut check_control)?;
@@ -534,13 +649,18 @@ impl ResumableUploader {
             while buf_pos < chunk_buf.len() {
                 check_control_or_err(&mut check_control)?;
 
+                let current_token = match override_token.take() {
+                    Some(tok) => tok,
+                    None => resolve_token(&mut get_token, false).await?,
+                };
+
                 let send_offset = chunk_start + buf_pos as u64;
                 let slice = chunk_buf[buf_pos..].to_vec();
                 let end_byte = send_offset + slice.len() as u64 - 1;
                 let content_range = format!("bytes {send_offset}-{end_byte}/{total_bytes}");
 
                 match self
-                    .send_chunk_put(access_token, &session_uri, Some(&content_range), slice)
+                    .send_chunk_put(&current_token, &session_uri, Some(&content_range), slice)
                     .await
                 {
                     PutOutcome::Completed(file_id) => {
@@ -564,7 +684,19 @@ impl ResumableUploader {
                         buf_pos = (next_offset - chunk_start) as usize;
                         offset = next_offset;
                         retry_attempt = 0;
+                        did_401_refresh = false;
                         on_progress(offset);
+                    }
+                    PutOutcome::Unauthorized(err_msg) => {
+                        if did_401_refresh {
+                            return Err(TransferError::Failed(err_msg));
+                        }
+                        did_401_refresh = true;
+                        let refreshed = resolve_token(&mut get_token, true).await?;
+                        if refreshed == current_token {
+                            return Err(TransferError::Failed(err_msg));
+                        }
+                        override_token = Some(refreshed);
                     }
                     PutOutcome::SessionExpired => {
                         if chunk_start > 0 {
@@ -574,6 +706,7 @@ impl ResumableUploader {
                             ));
                         }
                         retry_attempt += 1;
+                        did_401_refresh = false;
                         if retry_attempt > MAX_RETRIES {
                             return Err(TransferError::Failed(
                                 "Google Drive upload session expired repeatedly.".to_string(),
@@ -583,6 +716,7 @@ impl ResumableUploader {
                             .recreate_session(
                                 &target,
                                 &mut recreate_count,
+                                &mut get_token,
                                 &mut check_control,
                                 &mut on_session,
                                 &mut on_progress,
@@ -597,6 +731,7 @@ impl ResumableUploader {
                             _ => "Stream upload stalled with no byte progress after maximum retries."
                                 .to_string(),
                         };
+                        did_401_refresh = false;
                         match self
                             .recover_after_transient(
                                 &target,
@@ -605,6 +740,7 @@ impl ResumableUploader {
                                 &mut retry_attempt,
                                 &mut recreate_count,
                                 err_msg,
+                                &mut get_token,
                                 &mut check_control,
                                 &mut on_session,
                                 &mut on_progress,
@@ -639,34 +775,54 @@ impl ResumableUploader {
         ))
     }
 
-    async fn upload_zero_byte_file<FCheck, FSession, FProgress>(
+    async fn upload_zero_byte_file<FToken, FCheck, FSession, FProgress>(
         &self,
         target: &UploadTarget<'_>,
         session_uri: &mut String,
+        get_token: &mut FToken,
         check_control: &mut FCheck,
         on_session: &mut FSession,
         on_progress: &mut FProgress,
     ) -> Result<String, TransferError>
     where
+        FToken: FnMut(bool) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>,
         FCheck: FnMut() -> UploadControl,
         FSession: FnMut(&str),
         FProgress: FnMut(u64),
     {
         let mut retry_attempt: u32 = 0;
         let mut recreate_count: u32 = 0;
+        let mut did_401_refresh = false;
+        let mut override_token: Option<String> = None;
 
         loop {
             check_control_or_err(check_control)?;
+            let current_token = match override_token.take() {
+                Some(tok) => tok,
+                None => resolve_token(get_token, false).await?,
+            };
             match self
-                .send_chunk_put(target.access_token, session_uri, None, Vec::new())
+                .send_chunk_put(&current_token, session_uri, None, Vec::new())
                 .await
             {
                 PutOutcome::Completed(id) => {
                     on_progress(0);
                     return Ok(id);
                 }
+                PutOutcome::Unauthorized(err_msg) => {
+                    if did_401_refresh {
+                        return Err(TransferError::Failed(err_msg));
+                    }
+                    did_401_refresh = true;
+                    let refreshed = resolve_token(get_token, true).await?;
+                    if refreshed == current_token {
+                        return Err(TransferError::Failed(err_msg));
+                    }
+                    override_token = Some(refreshed);
+                }
                 PutOutcome::SessionExpired => {
                     retry_attempt += 1;
+                    did_401_refresh = false;
                     if retry_attempt > MAX_RETRIES {
                         return Err(TransferError::Failed(
                             "Google Drive upload session expired repeatedly.".to_string(),
@@ -676,6 +832,7 @@ impl ResumableUploader {
                         .recreate_session(
                             target,
                             &mut recreate_count,
+                            get_token,
                             check_control,
                             on_session,
                             on_progress,
@@ -687,6 +844,7 @@ impl ResumableUploader {
                         PutOutcome::Retryable(msg) => msg,
                         _ => "Failed to upload 0-byte file after maximum retries.".to_string(),
                     };
+                    did_401_refresh = false;
                     match self
                         .recover_after_transient(
                             target,
@@ -695,6 +853,7 @@ impl ResumableUploader {
                             &mut retry_attempt,
                             &mut recreate_count,
                             err_msg,
+                            get_token,
                             check_control,
                             on_session,
                             on_progress,
@@ -711,15 +870,17 @@ impl ResumableUploader {
         }
     }
 
-    async fn recreate_session<FCheck, FSession, FProgress>(
+    async fn recreate_session<FToken, FCheck, FSession, FProgress>(
         &self,
         target: &UploadTarget<'_>,
         recreate_count: &mut u32,
+        get_token: &mut FToken,
         check_control: &mut FCheck,
         on_session: &mut FSession,
         on_progress: &mut FProgress,
     ) -> Result<String, TransferError>
     where
+        FToken: FnMut(bool) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>,
         FCheck: FnMut() -> UploadControl,
         FSession: FnMut(&str),
         FProgress: FnMut(u64),
@@ -731,7 +892,7 @@ impl ResumableUploader {
             ));
         }
         let new_uri = self
-            .start_session_with_retry(target, check_control)
+            .start_session_with_retry(target, get_token, check_control)
             .await?;
         on_session(&new_uri);
         on_progress(0);
@@ -739,7 +900,7 @@ impl ResumableUploader {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn recover_after_transient<FCheck, FSession, FProgress>(
+    async fn recover_after_transient<FToken, FCheck, FSession, FProgress>(
         &self,
         target: &UploadTarget<'_>,
         session_uri: &str,
@@ -747,11 +908,13 @@ impl ResumableUploader {
         retry_attempt: &mut u32,
         recreate_count: &mut u32,
         err_msg: String,
+        get_token: &mut FToken,
         check_control: &mut FCheck,
         on_session: &mut FSession,
         on_progress: &mut FProgress,
     ) -> Result<RecoveryAction, TransferError>
     where
+        FToken: FnMut(bool) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>,
         FCheck: FnMut() -> UploadControl,
         FSession: FnMut(&str),
         FProgress: FnMut(u64),
@@ -763,19 +926,38 @@ impl ResumableUploader {
         *retry_attempt += 1;
         sleep_cooperative(delay_ms, check_control).await?;
 
+        let mut did_401_refresh = false;
+        let mut override_token: Option<String> = None;
         let status = loop {
+            check_control_or_err(check_control)?;
+            let current_token = match override_token.take() {
+                Some(tok) => tok,
+                None => resolve_token(get_token, false).await?,
+            };
             match self
-                .query_offset_internal(target.access_token, session_uri, target.total_bytes)
+                .query_offset_internal(&current_token, session_uri, target.total_bytes)
                 .await
             {
                 Ok(status) => break status,
-                Err((true, retry_err)) if *retry_attempt < MAX_RETRIES => {
+                Err(InternalErr::Unauthorized(msg)) if !did_401_refresh => {
+                    did_401_refresh = true;
+                    let refreshed = resolve_token(get_token, true).await?;
+                    if refreshed == current_token {
+                        return Err(TransferError::Failed(msg));
+                    }
+                    override_token = Some(refreshed);
+                }
+                Err(InternalErr::Retryable(_)) if *retry_attempt < MAX_RETRIES => {
                     let delay_ms = self.backoff_delay_ms(*retry_attempt);
                     *retry_attempt += 1;
-                    let _ = retry_err;
+                    did_401_refresh = false;
                     sleep_cooperative(delay_ms, check_control).await?;
                 }
-                Err((_, query_err)) => return Err(TransferError::Failed(query_err)),
+                Err(
+                    InternalErr::Unauthorized(query_err)
+                    | InternalErr::Retryable(query_err)
+                    | InternalErr::Fatal(query_err),
+                ) => return Err(TransferError::Failed(query_err)),
             }
         };
 
@@ -794,6 +976,7 @@ impl ResumableUploader {
                     .recreate_session(
                         target,
                         recreate_count,
+                        get_token,
                         check_control,
                         on_session,
                         on_progress,
@@ -805,53 +988,94 @@ impl ResumableUploader {
         }
     }
 
-    async fn start_session_with_retry<FCheck>(
+    async fn start_session_with_retry<FToken, FCheck>(
         &self,
         target: &UploadTarget<'_>,
+        get_token: &mut FToken,
         check_control: &mut FCheck,
     ) -> Result<String, TransferError>
     where
+        FToken: FnMut(bool) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>,
         FCheck: FnMut() -> UploadControl,
     {
         let mut attempt: u32 = 0;
+        let mut did_401_refresh = false;
+        let mut override_token: Option<String> = None;
         loop {
             check_control_or_err(check_control)?;
-            match self.start_session_internal(target).await {
+            let current_token = match override_token.take() {
+                Some(tok) => tok,
+                None => resolve_token(get_token, false).await?,
+            };
+            match self.start_session_internal(&current_token, target).await {
                 Ok(uri) => return Ok(uri),
-                Err((true, _)) if attempt < MAX_RETRIES => {
+                Err(InternalErr::Unauthorized(msg)) if !did_401_refresh => {
+                    did_401_refresh = true;
+                    let refreshed = resolve_token(get_token, true).await?;
+                    if refreshed == current_token {
+                        return Err(TransferError::Failed(msg));
+                    }
+                    override_token = Some(refreshed);
+                }
+                Err(InternalErr::Retryable(_)) if attempt < MAX_RETRIES => {
                     let delay_ms = self.backoff_delay_ms(attempt);
                     attempt += 1;
+                    did_401_refresh = false;
                     sleep_cooperative(delay_ms, check_control).await?;
                 }
-                Err((_, msg)) => return Err(TransferError::Failed(msg)),
+                Err(
+                    InternalErr::Unauthorized(msg)
+                    | InternalErr::Retryable(msg)
+                    | InternalErr::Fatal(msg),
+                ) => return Err(TransferError::Failed(msg)),
             }
         }
     }
 
-    async fn query_offset_with_retry<FCheck>(
+    async fn query_offset_with_retry<FToken, FCheck>(
         &self,
-        access_token: &str,
         session_uri: &str,
         total_bytes: u64,
+        get_token: &mut FToken,
         check_control: &mut FCheck,
     ) -> Result<ResumeStatus, TransferError>
     where
+        FToken: FnMut(bool) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>,
         FCheck: FnMut() -> UploadControl,
     {
         let mut attempt: u32 = 0;
+        let mut did_401_refresh = false;
+        let mut override_token: Option<String> = None;
         loop {
             check_control_or_err(check_control)?;
+            let current_token = match override_token.take() {
+                Some(tok) => tok,
+                None => resolve_token(get_token, false).await?,
+            };
             match self
-                .query_offset_internal(access_token, session_uri, total_bytes)
+                .query_offset_internal(&current_token, session_uri, total_bytes)
                 .await
             {
                 Ok(status) => return Ok(status),
-                Err((true, _)) if attempt < MAX_RETRIES => {
+                Err(InternalErr::Unauthorized(msg)) if !did_401_refresh => {
+                    did_401_refresh = true;
+                    let refreshed = resolve_token(get_token, true).await?;
+                    if refreshed == current_token {
+                        return Err(TransferError::Failed(msg));
+                    }
+                    override_token = Some(refreshed);
+                }
+                Err(InternalErr::Retryable(_)) if attempt < MAX_RETRIES => {
                     let delay_ms = self.backoff_delay_ms(attempt);
                     attempt += 1;
+                    did_401_refresh = false;
                     sleep_cooperative(delay_ms, check_control).await?;
                 }
-                Err((_, msg)) => return Err(TransferError::Failed(msg)),
+                Err(
+                    InternalErr::Unauthorized(msg)
+                    | InternalErr::Retryable(msg)
+                    | InternalErr::Fatal(msg),
+                ) => return Err(TransferError::Failed(msg)),
             }
         }
     }
@@ -908,7 +1132,9 @@ impl ResumableUploader {
 
         let err_body = resp.text().await.unwrap_or_default();
         let msg = format_drive_http_error("upload chunk", status, &err_body);
-        if is_retryable_status(status) {
+        if status == StatusCode::UNAUTHORIZED {
+            PutOutcome::Unauthorized(msg)
+        } else if is_retryable_status(status) {
             PutOutcome::Retryable(msg)
         } else {
             PutOutcome::Fatal(msg)
@@ -918,6 +1144,28 @@ impl ResumableUploader {
     fn backoff_delay_ms(&self, attempt: u32) -> u64 {
         let factor = 1u64.checked_shl(attempt).unwrap_or(u64::MAX);
         self.backoff_base_ms.saturating_mul(factor)
+    }
+}
+
+async fn resolve_token<FToken>(
+    get_token: &mut FToken,
+    force_refresh: bool,
+) -> Result<String, TransferError>
+where
+    FToken: FnMut(bool) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>,
+{
+    get_token(force_refresh)
+        .await
+        .map_err(TransferError::Failed)
+}
+
+fn classify_http_err(status: StatusCode, msg: String) -> InternalErr {
+    if status == StatusCode::UNAUTHORIZED {
+        InternalErr::Unauthorized(msg)
+    } else if is_retryable_status(status) {
+        InternalErr::Retryable(msg)
+    } else {
+        InternalErr::Fatal(msg)
     }
 }
 
@@ -1558,5 +1806,112 @@ mod tests {
         zero_srv.await.expect("zero server");
         let _ = std::fs::remove_file(&empty_file);
         assert_eq!(zero_res, Ok("zero-ok".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_resumable_upload_refreshes_token_on_401() {
+        let total_size: usize = 9 * 1024 * 1024;
+        let payload = make_pattern_bytes(total_size);
+        let temp_file = std::env::temp_dir().join(format!(
+            "cabledrive-resumable-401-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&temp_file, &payload).expect("write temp 9 MiB payload");
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock 401 drive server");
+        let addr = listener.local_addr().expect("mock addr");
+        let base_url = format!("http://{addr}");
+        let base_srv = base_url.clone();
+
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept conn");
+                let req = read_http_request(&mut stream).await;
+                let auth = req.headers.get("authorization").cloned().unwrap_or_default();
+
+                if req.method == "POST" && req.target.starts_with("/upload/drive/v3/files") {
+                    assert_eq!(auth, "Bearer tok-initial");
+                    let loc = format!("{base_srv}/upload/sess-401");
+                    write_http_response(&mut stream, "200 OK", &[("Location", &loc)], "").await;
+                    continue;
+                }
+
+                if req.method == "PUT" && req.target == "/upload/sess-401" {
+                    let cr = req.headers.get("content-range").cloned().unwrap_or_default();
+                    if cr.starts_with("bytes 0-8388607/") {
+                        assert_eq!(auth, "Bearer tok-initial");
+                        write_http_response(
+                            &mut stream,
+                            "308 Permanent Redirect",
+                            &[("Range", "bytes=0-8388607")],
+                            "",
+                        )
+                        .await;
+                        continue;
+                    }
+                    if auth == "Bearer tok-initial" {
+                        write_http_response(
+                            &mut stream,
+                            "401 Unauthorized",
+                            &[("Content-Type", "text/plain")],
+                            "expired mid-upload",
+                        )
+                        .await;
+                        continue;
+                    }
+                    assert_eq!(auth, "Bearer tok-refreshed");
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        &[("Content-Type", "application/json")],
+                        r#"{"id":"drive-401-ok"}"#,
+                    )
+                    .await;
+                    break;
+                }
+
+                panic!("unexpected request: {} {}", req.method, req.target);
+            }
+        });
+
+        let force_calls = Arc::new(AtomicUsize::new(0));
+        let force_calls_cb = Arc::clone(&force_calls);
+        let token_state = Arc::new(Mutex::new("tok-initial".to_string()));
+        let token_state_cb = Arc::clone(&token_state);
+
+        let uploader = ResumableUploader::with_base_url(reqwest::Client::new(), base_url, 10);
+        let res = uploader
+            .upload_file_resumable_with_auth(
+                "folder-1",
+                "clip.mp4",
+                "video/mp4",
+                &temp_file,
+                total_size as u64,
+                None,
+                move |force_refresh| {
+                    let calls = Arc::clone(&force_calls_cb);
+                    let tok = Arc::clone(&token_state_cb);
+                    Box::pin(async move {
+                        let mut guard = tok.lock().unwrap();
+                        if force_refresh {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            *guard = "tok-refreshed".to_string();
+                        }
+                        Ok(guard.clone())
+                    })
+                },
+                || UploadControl::Run,
+                |_| {},
+                |_| {},
+            )
+            .await;
+
+        server_handle.await.expect("mock 401 server task");
+        let _ = std::fs::remove_file(&temp_file);
+
+        assert_eq!(res, Ok("drive-401-ok".to_string()));
+        assert_eq!(force_calls.load(Ordering::SeqCst), 1);
     }
 }

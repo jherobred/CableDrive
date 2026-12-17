@@ -10,12 +10,15 @@ use tokio::io::AsyncRead;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 
 use crate::drive::client::{find_duplicate_in_folder, GOOGLE_API_BASE};
-use crate::drive::oauth::{ensure_valid_access_token, load_client_config};
+use crate::drive::oauth::{
+    ensure_valid_access_token, load_client_config, refresh_access_token,
+};
 use crate::drive::resumable::{ResumableUploader, TransferError, UploadControl};
 use crate::models::{
     Destination, MediaItem, TransferProgressEvent, TransferState, TransferTask, TransportMode,
 };
 use crate::storage::db::Database;
+use crate::storage::vault::load_tokens;
 
 pub trait MediaSource: Send + Sync {
     fn pull_to_file<'a>(
@@ -105,11 +108,13 @@ pub fn available_disk_bytes(path: &Path) -> Result<u64, String> {
 
 pub type ProgressCallback = Arc<dyn Fn(TransferProgressEvent) + Send + Sync>;
 pub type NotifyCallback = Arc<dyn Fn(String, String) + Send + Sync>;
+type DiskFreeProvider = Arc<dyn Fn(&Path) -> Result<u64, String> + Send + Sync>;
 
 struct TaskEntry {
     ctrl: AtomicU8,
     finished: AtomicBool,
-    notify: Notify,
+    ctrl_notify: Notify,
+    done_notify: Notify,
 }
 
 impl TaskEntry {
@@ -117,7 +122,8 @@ impl TaskEntry {
         Self {
             ctrl: AtomicU8::new(CTRL_RUN),
             finished: AtomicBool::new(false),
-            notify: Notify::new(),
+            ctrl_notify: Notify::new(),
+            done_notify: Notify::new(),
         }
     }
 
@@ -126,6 +132,21 @@ impl TaskEntry {
             CTRL_PAUSE => UploadControl::Pause,
             CTRL_CANCEL => UploadControl::Cancel,
             _ => UploadControl::Run,
+        }
+    }
+
+    fn set_control(&self, value: u8) {
+        self.ctrl.store(value, Ordering::SeqCst);
+        self.ctrl_notify.notify_waiters();
+    }
+
+    async fn wait_control_stop(&self) {
+        loop {
+            let notified = self.ctrl_notify.notified();
+            if self.ctrl.load(Ordering::SeqCst) != CTRL_RUN {
+                return;
+            }
+            notified.await;
         }
     }
 }
@@ -146,7 +167,7 @@ impl Drop for TaskEntryGuard {
                 }
             }
         }
-        self.entry.notify.notify_waiters();
+        self.entry.done_notify.notify_waiters();
     }
 }
 
@@ -220,7 +241,9 @@ pub struct TransferManager {
     http: reqwest::Client,
     drive_base_url: String,
     backoff_base_ms: u64,
+    disk_free_fn: DiskFreeProvider,
     usb_pull_lock: Arc<AsyncMutex<()>>,
+    auth_refresh_lock: AsyncMutex<()>,
     controls: Mutex<HashMap<String, Arc<TaskEntry>>>,
     semaphore: Mutex<(u8, Arc<Semaphore>)>,
     on_progress: ProgressCallback,
@@ -262,6 +285,33 @@ impl TransferManager {
         drive_base_url: String,
         backoff_base_ms: u64,
     ) -> Arc<Self> {
+        Self::with_options(
+            db,
+            tokens_path,
+            default_staging_dir,
+            media_source,
+            http,
+            on_progress,
+            on_notify,
+            drive_base_url,
+            backoff_base_ms,
+            Arc::new(available_disk_bytes),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_options(
+        db: Arc<Database>,
+        tokens_path: PathBuf,
+        default_staging_dir: PathBuf,
+        media_source: Arc<dyn MediaSource>,
+        http: reqwest::Client,
+        on_progress: ProgressCallback,
+        on_notify: NotifyCallback,
+        drive_base_url: String,
+        backoff_base_ms: u64,
+        disk_free_fn: DiskFreeProvider,
+    ) -> Arc<Self> {
         let max_conc = db
             .load_settings()
             .map(|s| s.max_concurrency.clamp(1, 3))
@@ -274,7 +324,9 @@ impl TransferManager {
             http,
             drive_base_url: drive_base_url.trim_end_matches('/').to_string(),
             backoff_base_ms,
+            disk_free_fn,
             usb_pull_lock: Arc::new(AsyncMutex::new(())),
+            auth_refresh_lock: AsyncMutex::new(()),
             controls: Mutex::new(HashMap::new()),
             semaphore: Mutex::new((max_conc, Arc::new(Semaphore::new(max_conc as usize)))),
             on_progress,
@@ -369,36 +421,50 @@ impl TransferManager {
             .get_transfer(task_id)?
             .ok_or_else(|| format!("Transfer task not found: {task_id}"))?;
 
-        {
+        if !is_active_state(task.state) {
+            return Ok(());
+        }
+
+        if task.state == TransferState::Verifying {
+            self.wait_for_existing_worker(task_id).await?;
+            return Ok(());
+        }
+
+        let active_entry = {
             let map = self
                 .controls
                 .lock()
                 .map_err(|e| format!("controls lock poisoned: {e}"))?;
-            if let Some(entry) = map.get(task_id) {
-                entry.ctrl.store(CTRL_PAUSE, Ordering::SeqCst);
-            }
+            map.get(task_id).cloned()
+        };
+
+        if let Some(entry) = active_entry {
+            entry.set_control(CTRL_PAUSE);
+            self.wait_for_existing_worker(task_id).await?;
         }
 
-        if is_active_state(task.state) {
-            self.db.update_transfer_progress(
-                &task.id,
-                TransferState::Paused,
-                task.bytes_uploaded,
-                task.session_uri.as_deref(),
-                task.staged_path.as_deref(),
-                task.drive_file_id.as_deref(),
-                task.error_message.as_deref(),
-            )?;
-            self.emit_progress(TransferProgressEvent {
-                task_id: task.id,
-                state: TransferState::Paused,
-                bytes_uploaded: task.bytes_uploaded,
-                total_bytes: task.total_bytes,
-                speed_bps: 0,
-                eta_seconds: None,
-                error_message: task.error_message,
-                drive_file_id: task.drive_file_id,
-            });
+        if let Some(current) = self.db.get_transfer(task_id)? {
+            if is_pausable_state(current.state) {
+                self.db.update_transfer_progress(
+                    &current.id,
+                    TransferState::Paused,
+                    current.bytes_uploaded,
+                    current.session_uri.as_deref(),
+                    current.staged_path.as_deref(),
+                    current.drive_file_id.as_deref(),
+                    current.error_message.as_deref(),
+                )?;
+                self.emit_progress(TransferProgressEvent {
+                    task_id: current.id,
+                    state: TransferState::Paused,
+                    bytes_uploaded: current.bytes_uploaded,
+                    total_bytes: current.total_bytes,
+                    speed_bps: 0,
+                    eta_seconds: None,
+                    error_message: current.error_message,
+                    drive_file_id: current.drive_file_id,
+                });
+            }
         }
 
         Ok(())
@@ -470,37 +536,55 @@ impl TransferManager {
             .get_transfer(task_id)?
             .ok_or_else(|| format!("Transfer task not found: {task_id}"))?;
 
+        if matches!(
+            task.state,
+            TransferState::Completed | TransferState::Skipped
+        ) {
+            return Ok(());
+        }
+
         {
             let map = self
                 .controls
                 .lock()
                 .map_err(|e| format!("controls lock poisoned: {e}"))?;
             if let Some(entry) = map.get(task_id) {
-                entry.ctrl.store(CTRL_CANCEL, Ordering::SeqCst);
+                entry.set_control(CTRL_CANCEL);
             }
         }
 
-        remove_staged_file(task.staged_path.as_deref());
+        self.wait_for_existing_worker(task_id).await?;
 
-        self.db.update_transfer_progress(
-            &task.id,
-            TransferState::Cancelled,
-            task.bytes_uploaded,
-            None,
-            None,
-            None,
-            None,
-        )?;
-        self.emit_progress(TransferProgressEvent {
-            task_id: task.id,
-            state: TransferState::Cancelled,
-            bytes_uploaded: task.bytes_uploaded,
-            total_bytes: task.total_bytes,
-            speed_bps: 0,
-            eta_seconds: None,
-            error_message: None,
-            drive_file_id: None,
-        });
+        if let Some(current) = self.db.get_transfer(task_id)? {
+            if matches!(
+                current.state,
+                TransferState::Completed | TransferState::Skipped
+            ) {
+                return Ok(());
+            }
+            remove_staged_file(current.staged_path.as_deref());
+            if current.state != TransferState::Cancelled || current.staged_path.is_some() {
+                self.db.update_transfer_progress(
+                    &current.id,
+                    TransferState::Cancelled,
+                    current.bytes_uploaded,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                self.emit_progress(TransferProgressEvent {
+                    task_id: current.id,
+                    state: TransferState::Cancelled,
+                    bytes_uploaded: current.bytes_uploaded,
+                    total_bytes: current.total_bytes,
+                    speed_bps: 0,
+                    eta_seconds: None,
+                    error_message: None,
+                    drive_file_id: None,
+                });
+            }
+        }
 
         Ok(())
     }
@@ -512,13 +596,13 @@ impl TransferManager {
                 .lock()
                 .map_err(|e| format!("controls lock poisoned: {e}"))?;
             for entry in map.values() {
-                entry.ctrl.store(CTRL_PAUSE, Ordering::SeqCst);
+                entry.set_control(CTRL_PAUSE);
             }
         }
 
         let tasks = self.db.list_transfers()?;
         for task in tasks {
-            if is_active_state(task.state) {
+            if is_pausable_state(task.state) {
                 self.pause_task(&task.id).await?;
             }
         }
@@ -553,7 +637,7 @@ impl TransferManager {
             };
             match existing {
                 Some(entry) if !entry.finished.load(Ordering::SeqCst) => {
-                    let notified = entry.notify.notified();
+                    let notified = entry.done_notify.notified();
                     if !entry.finished.load(Ordering::SeqCst) {
                         notified.await;
                     }
@@ -631,17 +715,25 @@ impl TransferManager {
         };
 
         if entry.control() != UploadControl::Run {
-            self.handle_early_control(&task_id, entry.control());
+            self.handle_early_control(&task_id, entry.control(), None, None, None);
             return;
         }
 
         let sem = self.acquire_semaphore();
-        let Ok(_permit) = sem.acquire_owned().await else {
-            return;
+        let _permit = tokio::select! {
+            biased;
+            _ = entry.wait_control_stop() => {
+                self.handle_early_control(&task_id, entry.control(), None, None, None);
+                return;
+            }
+            res = sem.acquire_owned() => match res {
+                Ok(permit) => permit,
+                Err(_) => return,
+            }
         };
 
         if entry.control() != UploadControl::Run {
-            self.handle_early_control(&task_id, entry.control());
+            self.handle_early_control(&task_id, entry.control(), None, None, None);
             return;
         }
 
@@ -649,7 +741,11 @@ impl TransferManager {
             Ok(Some(t)) => t,
             Ok(None) => return,
             Err(e) => {
-                self.fail_task_simple(&task_id, "", 0, 0, None, None, e);
+                if entry.control() != UploadControl::Run {
+                    self.handle_early_control(&task_id, entry.control(), None, None, None);
+                } else {
+                    self.fail_task_simple(&task_id, "", 0, 0, None, None, e);
+                }
                 return;
             }
         };
@@ -661,6 +757,10 @@ impl TransferManager {
             return;
         }
 
+        let mut active_bytes_uploaded = task.bytes_uploaded;
+        let mut active_session_uri = task.session_uri.clone();
+        let mut staged_path_str = task.staged_path.clone();
+
         let settings = self.db.load_settings().unwrap_or_default();
         let staging_dir = settings
             .staging_dir
@@ -670,40 +770,87 @@ impl TransferManager {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.default_staging_dir.clone());
 
-        let access_token = match self.resolve_access_token().await {
-            Ok(tok) => tok,
-            Err(err) => {
-                self.fail_task_simple(
+        if skip_duplicates && active_session_uri.is_none() {
+            let mut dup_token = match self.resolve_access_token(false, None).await {
+                Ok(tok) => tok,
+                Err(err) => {
+                    if entry.control() != UploadControl::Run {
+                        self.handle_early_control(
+                            &task.id,
+                            entry.control(),
+                            Some(active_bytes_uploaded),
+                            active_session_uri.as_deref(),
+                            staged_path_str.as_deref(),
+                        );
+                    } else {
+                        self.fail_task_simple(
+                            &task.id,
+                            &task.filename,
+                            active_bytes_uploaded,
+                            task.total_bytes,
+                            active_session_uri.as_deref(),
+                            staged_path_str.as_deref(),
+                            err,
+                        );
+                    }
+                    return;
+                }
+            };
+
+            if entry.control() != UploadControl::Run {
+                self.handle_early_control(
                     &task.id,
-                    &task.filename,
-                    task.bytes_uploaded,
-                    task.total_bytes,
-                    task.session_uri.as_deref(),
-                    task.staged_path.as_deref(),
-                    err,
+                    entry.control(),
+                    Some(active_bytes_uploaded),
+                    active_session_uri.as_deref(),
+                    staged_path_str.as_deref(),
                 );
                 return;
             }
-        };
 
-        if entry.control() != UploadControl::Run {
-            self.handle_early_control(&task.id, entry.control());
-            return;
-        }
-
-        if skip_duplicates && task.session_uri.is_none() {
-            match find_duplicate_in_folder(
+            let mut dup_res = find_duplicate_in_folder(
                 &self.http,
                 &self.drive_base_url,
-                &access_token,
+                &dup_token,
                 &task.destination_folder_id,
                 &task.filename,
                 task.total_bytes,
             )
-            .await
-            {
+            .await;
+
+            if let Err(ref err) = dup_res {
+                if err.contains("authentication expired") && entry.control() == UploadControl::Run {
+                    if let Ok(refreshed) = self.resolve_access_token(true, Some(&dup_token)).await {
+                        if refreshed != dup_token {
+                            dup_token = refreshed;
+                            dup_res = find_duplicate_in_folder(
+                                &self.http,
+                                &self.drive_base_url,
+                                &dup_token,
+                                &task.destination_folder_id,
+                                &task.filename,
+                                task.total_bytes,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+
+            if entry.control() != UploadControl::Run {
+                self.handle_early_control(
+                    &task.id,
+                    entry.control(),
+                    Some(active_bytes_uploaded),
+                    active_session_uri.as_deref(),
+                    staged_path_str.as_deref(),
+                );
+                return;
+            }
+
+            match dup_res {
                 Ok(Some(existing_id)) => {
-                    remove_staged_file(task.staged_path.as_deref());
+                    remove_staged_file(staged_path_str.as_deref());
                     let _ = self.db.update_transfer_progress(
                         &task.id,
                         TransferState::Skipped,
@@ -730,10 +877,10 @@ impl TransferManager {
                     self.fail_task_simple(
                         &task.id,
                         &task.filename,
-                        task.bytes_uploaded,
+                        active_bytes_uploaded,
                         task.total_bytes,
-                        task.session_uri.as_deref(),
-                        task.staged_path.as_deref(),
+                        active_session_uri.as_deref(),
+                        staged_path_str.as_deref(),
                         err,
                     );
                     return;
@@ -742,7 +889,13 @@ impl TransferManager {
         }
 
         if entry.control() != UploadControl::Run {
-            self.handle_early_control(&task.id, entry.control());
+            self.handle_early_control(
+                &task.id,
+                entry.control(),
+                Some(active_bytes_uploaded),
+                active_session_uri.as_deref(),
+                staged_path_str.as_deref(),
+            );
             return;
         }
 
@@ -751,7 +904,6 @@ impl TransferManager {
             Stream(Box<dyn AsyncRead + Unpin + Send>),
         }
 
-        let mut staged_path_str: Option<String> = task.staged_path.clone();
         let existing_staged_ready = staged_path_str.as_deref().and_then(|p| {
             let path = Path::new(p);
             std::fs::metadata(path)
@@ -763,49 +915,109 @@ impl TransferManager {
         let upload_source = if let Some(ready_path) = existing_staged_ready {
             UploadSource::File(ready_path)
         } else {
-            if let Err(e) = std::fs::create_dir_all(&staging_dir) {
-                self.fail_task_simple(
+            let usb_guard = tokio::select! {
+                biased;
+                _ = entry.wait_control_stop() => {
+                    self.handle_early_control(
+                        &task.id,
+                        entry.control(),
+                        Some(active_bytes_uploaded),
+                        active_session_uri.as_deref(),
+                        staged_path_str.as_deref(),
+                    );
+                    return;
+                }
+                guard = self.usb_pull_lock.lock() => guard,
+            };
+
+            if entry.control() != UploadControl::Run {
+                drop(usb_guard);
+                self.handle_early_control(
                     &task.id,
-                    &task.filename,
-                    task.bytes_uploaded,
-                    task.total_bytes,
-                    task.session_uri.as_deref(),
-                    None,
-                    format!(
-                        "Failed to create staging directory {}: {e}",
-                        staging_dir.display()
-                    ),
+                    entry.control(),
+                    Some(active_bytes_uploaded),
+                    active_session_uri.as_deref(),
+                    staged_path_str.as_deref(),
                 );
                 return;
             }
 
-            let free_bytes = match available_disk_bytes(&staging_dir) {
-                Ok(b) => b,
-                Err(e) => {
+            if let Err(e) = std::fs::create_dir_all(&staging_dir) {
+                drop(usb_guard);
+                if entry.control() != UploadControl::Run {
+                    self.handle_early_control(
+                        &task.id,
+                        entry.control(),
+                        Some(active_bytes_uploaded),
+                        active_session_uri.as_deref(),
+                        None,
+                    );
+                } else {
                     self.fail_task_simple(
                         &task.id,
                         &task.filename,
-                        task.bytes_uploaded,
+                        active_bytes_uploaded,
                         task.total_bytes,
-                        task.session_uri.as_deref(),
+                        active_session_uri.as_deref(),
                         None,
-                        e,
+                        format!(
+                            "Failed to create staging directory {}: {e}",
+                            staging_dir.display()
+                        ),
                     );
+                }
+                return;
+            }
+
+            let free_bytes = match (self.disk_free_fn)(&staging_dir) {
+                Ok(b) => b,
+                Err(e) => {
+                    drop(usb_guard);
+                    if entry.control() != UploadControl::Run {
+                        self.handle_early_control(
+                            &task.id,
+                            entry.control(),
+                            Some(active_bytes_uploaded),
+                            active_session_uri.as_deref(),
+                            None,
+                        );
+                    } else {
+                        self.fail_task_simple(
+                            &task.id,
+                            &task.filename,
+                            active_bytes_uploaded,
+                            task.total_bytes,
+                            active_session_uri.as_deref(),
+                            None,
+                            e,
+                        );
+                    }
                     return;
                 }
             };
 
             match decide_staging_strategy(task.transport, task.total_bytes, free_bytes) {
                 StagingDecision::FailMtpLowSpace(msg) => {
-                    self.fail_task_simple(
-                        &task.id,
-                        &task.filename,
-                        task.bytes_uploaded,
-                        task.total_bytes,
-                        task.session_uri.as_deref(),
-                        None,
-                        msg,
-                    );
+                    drop(usb_guard);
+                    if entry.control() != UploadControl::Run {
+                        self.handle_early_control(
+                            &task.id,
+                            entry.control(),
+                            Some(active_bytes_uploaded),
+                            active_session_uri.as_deref(),
+                            None,
+                        );
+                    } else {
+                        self.fail_task_simple(
+                            &task.id,
+                            &task.filename,
+                            active_bytes_uploaded,
+                            task.total_bytes,
+                            active_session_uri.as_deref(),
+                            None,
+                            msg,
+                        );
+                    }
                     return;
                 }
                 StagingDecision::StageToDisk => {
@@ -817,11 +1029,23 @@ impl TransferManager {
                     let dest_str = dest_path.to_string_lossy().into_owned();
                     staged_path_str = Some(dest_str.clone());
 
+                    if entry.control() != UploadControl::Run {
+                        drop(usb_guard);
+                        self.handle_early_control(
+                            &task.id,
+                            entry.control(),
+                            Some(active_bytes_uploaded),
+                            active_session_uri.as_deref(),
+                            None,
+                        );
+                        return;
+                    }
+
                     let _ = self.db.update_transfer_progress(
                         &task.id,
                         TransferState::Staging,
-                        task.bytes_uploaded,
-                        task.session_uri.as_deref(),
+                        active_bytes_uploaded,
+                        active_session_uri.as_deref(),
                         Some(&dest_str),
                         None,
                         None,
@@ -829,7 +1053,7 @@ impl TransferManager {
                     self.emit_progress(TransferProgressEvent {
                         task_id: task.id.clone(),
                         state: TransferState::Staging,
-                        bytes_uploaded: task.bytes_uploaded,
+                        bytes_uploaded: active_bytes_uploaded,
                         total_bytes: task.total_bytes,
                         speed_bps: 0,
                         eta_seconds: None,
@@ -837,72 +1061,81 @@ impl TransferManager {
                         drive_file_id: None,
                     });
 
-                    let pull_result = {
-                        let _usb_guard = self.usb_pull_lock.lock().await;
-                        if entry.control() != UploadControl::Run {
-                            remove_staged_file(Some(&dest_str));
-                            self.handle_early_control(&task.id, entry.control());
-                            return;
-                        }
-                        self.media_source
-                            .pull_to_file(
-                                &task.device_serial,
-                                task.transport,
-                                &task.device_path,
-                                &dest_path,
-                            )
-                            .await
-                    };
-
-                    if let Err(err) = pull_result {
-                        remove_staged_file(Some(&dest_str));
-                        self.fail_task_simple(
-                            &task.id,
-                            &task.filename,
-                            task.bytes_uploaded,
-                            task.total_bytes,
-                            task.session_uri.as_deref(),
-                            None,
-                            err,
-                        );
-                        return;
-                    }
+                    let pull_result = self
+                        .media_source
+                        .pull_to_file(
+                            &task.device_serial,
+                            task.transport,
+                            &task.device_path,
+                            &dest_path,
+                        )
+                        .await;
+                    drop(usb_guard);
 
                     match entry.control() {
                         UploadControl::Cancel => {
                             remove_staged_file(Some(&dest_str));
-                            self.handle_early_control(&task.id, UploadControl::Cancel);
-                            return;
-                        }
-                        UploadControl::Pause => {
-                            let _ = self.db.update_transfer_progress(
+                            self.handle_early_control(
                                 &task.id,
-                                TransferState::Paused,
-                                task.bytes_uploaded,
-                                task.session_uri.as_deref(),
-                                Some(&dest_str),
+                                UploadControl::Cancel,
+                                Some(active_bytes_uploaded),
                                 None,
                                 None,
                             );
-                            self.emit_progress(TransferProgressEvent {
-                                task_id: task.id.clone(),
-                                state: TransferState::Paused,
-                                bytes_uploaded: task.bytes_uploaded,
-                                total_bytes: task.total_bytes,
-                                speed_bps: 0,
-                                eta_seconds: None,
-                                error_message: None,
-                                drive_file_id: None,
-                            });
                             return;
                         }
-                        UploadControl::Run => {}
+                        UploadControl::Pause => {
+                            let kept_path = if pull_result.is_ok() {
+                                Some(dest_str.as_str())
+                            } else {
+                                remove_staged_file(Some(&dest_str));
+                                None
+                            };
+                            self.handle_early_control(
+                                &task.id,
+                                UploadControl::Pause,
+                                Some(active_bytes_uploaded),
+                                active_session_uri.as_deref(),
+                                kept_path,
+                            );
+                            return;
+                        }
+                        UploadControl::Run => {
+                            if let Err(err) = pull_result {
+                                remove_staged_file(Some(&dest_str));
+                                self.fail_task_simple(
+                                    &task.id,
+                                    &task.filename,
+                                    active_bytes_uploaded,
+                                    task.total_bytes,
+                                    active_session_uri.as_deref(),
+                                    None,
+                                    err,
+                                );
+                                return;
+                            }
+                        }
                     }
 
                     UploadSource::File(dest_path)
                 }
                 StagingDecision::StreamAdbDirect => {
                     staged_path_str = None;
+                    active_bytes_uploaded = 0;
+                    active_session_uri = None;
+
+                    if entry.control() != UploadControl::Run {
+                        drop(usb_guard);
+                        self.handle_early_control(
+                            &task.id,
+                            entry.control(),
+                            Some(0),
+                            None,
+                            None,
+                        );
+                        return;
+                    }
+
                     let _ = self.db.update_transfer_progress(
                         &task.id,
                         TransferState::Staging,
@@ -923,16 +1156,22 @@ impl TransferManager {
                         drive_file_id: None,
                     });
 
-                    let stream_result = {
-                        let _usb_guard = self.usb_pull_lock.lock().await;
-                        if entry.control() != UploadControl::Run {
-                            self.handle_early_control(&task.id, entry.control());
-                            return;
-                        }
-                        self.media_source
-                            .open_adb_stream(&task.device_serial, &task.device_path)
-                            .await
-                    };
+                    let stream_result = self
+                        .media_source
+                        .open_adb_stream(&task.device_serial, &task.device_path)
+                        .await;
+                    drop(usb_guard);
+
+                    if entry.control() != UploadControl::Run {
+                        self.handle_early_control(
+                            &task.id,
+                            entry.control(),
+                            Some(0),
+                            None,
+                            None,
+                        );
+                        return;
+                    }
 
                     match stream_result {
                         Ok(stream) => UploadSource::Stream(stream),
@@ -953,11 +1192,59 @@ impl TransferManager {
             }
         };
 
+        if entry.control() != UploadControl::Run {
+            self.handle_early_control(
+                &task.id,
+                entry.control(),
+                Some(active_bytes_uploaded),
+                active_session_uri.as_deref(),
+                staged_path_str.as_deref(),
+            );
+            return;
+        }
+
+        let initial_token = match self.resolve_access_token(false, None).await {
+            Ok(tok) => tok,
+            Err(err) => {
+                if entry.control() != UploadControl::Run {
+                    self.handle_early_control(
+                        &task.id,
+                        entry.control(),
+                        Some(active_bytes_uploaded),
+                        active_session_uri.as_deref(),
+                        staged_path_str.as_deref(),
+                    );
+                } else {
+                    self.fail_task_simple(
+                        &task.id,
+                        &task.filename,
+                        active_bytes_uploaded,
+                        task.total_bytes,
+                        active_session_uri.as_deref(),
+                        staged_path_str.as_deref(),
+                        err,
+                    );
+                }
+                return;
+            }
+        };
+
+        if entry.control() != UploadControl::Run {
+            self.handle_early_control(
+                &task.id,
+                entry.control(),
+                Some(active_bytes_uploaded),
+                active_session_uri.as_deref(),
+                staged_path_str.as_deref(),
+            );
+            return;
+        }
+
         let _ = self.db.update_transfer_progress(
             &task.id,
             TransferState::Uploading,
-            task.bytes_uploaded,
-            task.session_uri.as_deref(),
+            active_bytes_uploaded,
+            active_session_uri.as_deref(),
             staged_path_str.as_deref(),
             None,
             None,
@@ -965,7 +1252,7 @@ impl TransferManager {
         self.emit_progress(TransferProgressEvent {
             task_id: task.id.clone(),
             state: TransferState::Uploading,
-            bytes_uploaded: task.bytes_uploaded,
+            bytes_uploaded: active_bytes_uploaded,
             total_bytes: task.total_bytes,
             speed_bps: 0,
             eta_seconds: None,
@@ -979,26 +1266,43 @@ impl TransferManager {
             self.backoff_base_ms,
         );
 
-        let current_session = Mutex::new(task.session_uri.clone());
-        let current_bytes = Mutex::new(task.bytes_uploaded);
-        let speed_tracker = Mutex::new(SpeedTracker::new(task.bytes_uploaded));
+        let current_session = Mutex::new(active_session_uri);
+        let current_bytes = Mutex::new(active_bytes_uploaded);
+        let speed_tracker = Mutex::new(SpeedTracker::new(active_bytes_uploaded));
+        let last_token = Arc::new(Mutex::new(initial_token));
+
+        let mgr_tok = Arc::clone(&self);
+        let last_tok_cb = Arc::clone(&last_token);
+        let token_provider = move |force_refresh: bool| -> Pin<
+            Box<dyn Future<Output = Result<String, String>> + Send>,
+        > {
+            let mgr = Arc::clone(&mgr_tok);
+            let tok_ref = Arc::clone(&last_tok_cb);
+            Box::pin(async move {
+                let prev = if force_refresh {
+                    tok_ref.lock().ok().map(|s| s.clone())
+                } else {
+                    None
+                };
+                let fresh = mgr.resolve_access_token(force_refresh, prev.as_deref()).await?;
+                if let Ok(mut guard) = tok_ref.lock() {
+                    *guard = fresh.clone();
+                }
+                Ok(fresh)
+            })
+        };
 
         let on_session = |uri: &str| {
             if let Ok(mut guard) = current_session.lock() {
                 *guard = Some(uri.to_string());
             }
-            if entry.control() == UploadControl::Cancel {
+            if entry.control() != UploadControl::Run {
                 return;
             }
-            let state = if entry.control() == UploadControl::Pause {
-                TransferState::Paused
-            } else {
-                TransferState::Uploading
-            };
             let bytes = current_bytes.lock().map(|b| *b).unwrap_or(0);
             let _ = self.db.update_transfer_progress(
                 &task.id,
-                state,
+                TransferState::Uploading,
                 bytes,
                 Some(uri),
                 staged_path_str.as_deref(),
@@ -1011,18 +1315,13 @@ impl TransferManager {
             if let Ok(mut guard) = current_bytes.lock() {
                 *guard = bytes;
             }
-            if entry.control() == UploadControl::Cancel {
+            if entry.control() != UploadControl::Run {
                 return;
             }
-            let state = if entry.control() == UploadControl::Pause {
-                TransferState::Paused
-            } else {
-                TransferState::Uploading
-            };
             let session_ref = current_session.lock().ok().and_then(|s| s.clone());
             let _ = self.db.update_transfer_progress(
                 &task.id,
-                state,
+                TransferState::Uploading,
                 bytes,
                 session_ref.as_deref(),
                 staged_path_str.as_deref(),
@@ -1042,7 +1341,7 @@ impl TransferManager {
                     };
                     self.emit_progress(TransferProgressEvent {
                         task_id: task.id.clone(),
-                        state,
+                        state: TransferState::Uploading,
                         bytes_uploaded: bytes,
                         total_bytes: task.total_bytes,
                         speed_bps,
@@ -1056,15 +1355,16 @@ impl TransferManager {
 
         let upload_res = match upload_source {
             UploadSource::File(ref staged_file) => {
+                let initial_session = current_session.lock().ok().and_then(|s| s.clone());
                 uploader
-                    .upload_file_resumable(
-                        &access_token,
+                    .upload_file_resumable_with_auth(
                         &task.destination_folder_id,
                         &task.filename,
                         &task.mime_type,
                         staged_file,
                         task.total_bytes,
-                        task.session_uri.clone(),
+                        initial_session,
+                        token_provider,
                         || entry.control(),
                         on_session,
                         on_progress,
@@ -1073,13 +1373,13 @@ impl TransferManager {
             }
             UploadSource::Stream(reader) => {
                 uploader
-                    .upload_stream_resumable(
-                        &access_token,
+                    .upload_stream_resumable_with_auth(
                         &task.destination_folder_id,
                         &task.filename,
                         &task.mime_type,
                         reader,
                         task.total_bytes,
+                        token_provider,
                         || entry.control(),
                         on_session,
                         on_progress,
@@ -1088,12 +1388,36 @@ impl TransferManager {
             }
         };
 
-        let final_bytes = current_bytes.lock().map(|b| *b).unwrap_or(task.bytes_uploaded);
+        let final_bytes = current_bytes.lock().map(|b| *b).unwrap_or(active_bytes_uploaded);
         let final_session = current_session.lock().ok().and_then(|s| s.clone());
         let final_speed = speed_tracker.lock().map(|t| t.speed_bps()).unwrap_or(0);
 
         match upload_res {
             Ok(drive_file_id) => {
+                if entry.control() == UploadControl::Cancel {
+                    remove_staged_file(staged_path_str.as_deref());
+                    let _ = self.db.update_transfer_progress(
+                        &task.id,
+                        TransferState::Cancelled,
+                        final_bytes,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    self.emit_progress(TransferProgressEvent {
+                        task_id: task.id.clone(),
+                        state: TransferState::Cancelled,
+                        bytes_uploaded: final_bytes,
+                        total_bytes: task.total_bytes,
+                        speed_bps: 0,
+                        eta_seconds: None,
+                        error_message: None,
+                        drive_file_id: None,
+                    });
+                    return;
+                }
+
                 let _ = self.db.update_transfer_progress(
                     &task.id,
                     TransferState::Verifying,
@@ -1188,46 +1512,119 @@ impl TransferManager {
                 });
             }
             Err(TransferError::Failed(msg)) => {
-                self.fail_task_simple(
-                    &task.id,
-                    &task.filename,
-                    final_bytes,
-                    task.total_bytes,
-                    final_session.as_deref(),
-                    staged_path_str.as_deref(),
-                    msg,
-                );
+                match entry.control() {
+                    UploadControl::Cancel => {
+                        remove_staged_file(staged_path_str.as_deref());
+                        let _ = self.db.update_transfer_progress(
+                            &task.id,
+                            TransferState::Cancelled,
+                            final_bytes,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                        self.emit_progress(TransferProgressEvent {
+                            task_id: task.id.clone(),
+                            state: TransferState::Cancelled,
+                            bytes_uploaded: final_bytes,
+                            total_bytes: task.total_bytes,
+                            speed_bps: 0,
+                            eta_seconds: None,
+                            error_message: None,
+                            drive_file_id: None,
+                        });
+                    }
+                    UploadControl::Pause => {
+                        let _ = self.db.update_transfer_progress(
+                            &task.id,
+                            TransferState::Paused,
+                            final_bytes,
+                            final_session.as_deref(),
+                            staged_path_str.as_deref(),
+                            None,
+                            None,
+                        );
+                        self.emit_progress(TransferProgressEvent {
+                            task_id: task.id.clone(),
+                            state: TransferState::Paused,
+                            bytes_uploaded: final_bytes,
+                            total_bytes: task.total_bytes,
+                            speed_bps: 0,
+                            eta_seconds: None,
+                            error_message: None,
+                            drive_file_id: None,
+                        });
+                    }
+                    UploadControl::Run => {
+                        self.fail_task_simple(
+                            &task.id,
+                            &task.filename,
+                            final_bytes,
+                            task.total_bytes,
+                            final_session.as_deref(),
+                            staged_path_str.as_deref(),
+                            msg,
+                        );
+                    }
+                }
             }
         }
     }
 
-    async fn resolve_access_token(&self) -> Result<String, String> {
+    async fn resolve_access_token(
+        &self,
+        force_refresh: bool,
+        failed_token: Option<&str>,
+    ) -> Result<String, String> {
+        let _guard = self.auth_refresh_lock.lock().await;
         let config = load_client_config(&self.db)?.ok_or_else(|| {
             "Google OAuth client is not configured. Complete Google Drive sign-in first."
                 .to_string()
         })?;
+        if force_refresh {
+            if let Ok(Some(current)) = load_tokens(&self.tokens_path) {
+                let now = chrono::Utc::now().timestamp();
+                if current.expires_at > now + 60
+                    && failed_token.map_or(false, |stale| current.access_token != stale)
+                {
+                    return Ok(current.access_token);
+                }
+            }
+            return refresh_access_token(&self.http, &config, &self.tokens_path).await;
+        }
         ensure_valid_access_token(&self.http, &config, &self.tokens_path).await
     }
 
-    fn handle_early_control(&self, task_id: &str, control: UploadControl) {
+    fn handle_early_control(
+        &self,
+        task_id: &str,
+        control: UploadControl,
+        override_bytes: Option<u64>,
+        override_session: Option<&str>,
+        override_staged: Option<&str>,
+    ) {
         let Ok(Some(task)) = self.db.get_transfer(task_id) else {
             return;
         };
+        let bytes = override_bytes.unwrap_or(task.bytes_uploaded);
         match control {
             UploadControl::Pause => {
+                let session = override_session.or(task.session_uri.as_deref());
+                let staged = override_staged.or(task.staged_path.as_deref());
                 let _ = self.db.update_transfer_progress(
                     &task.id,
                     TransferState::Paused,
-                    task.bytes_uploaded,
-                    task.session_uri.as_deref(),
-                    task.staged_path.as_deref(),
+                    bytes,
+                    session,
+                    staged,
                     task.drive_file_id.as_deref(),
                     task.error_message.as_deref(),
                 );
                 self.emit_progress(TransferProgressEvent {
                     task_id: task.id,
                     state: TransferState::Paused,
-                    bytes_uploaded: task.bytes_uploaded,
+                    bytes_uploaded: bytes,
                     total_bytes: task.total_bytes,
                     speed_bps: 0,
                     eta_seconds: None,
@@ -1236,11 +1633,12 @@ impl TransferManager {
                 });
             }
             UploadControl::Cancel => {
+                remove_staged_file(override_staged);
                 remove_staged_file(task.staged_path.as_deref());
                 let _ = self.db.update_transfer_progress(
                     &task.id,
                     TransferState::Cancelled,
-                    task.bytes_uploaded,
+                    bytes,
                     None,
                     None,
                     None,
@@ -1249,7 +1647,7 @@ impl TransferManager {
                 self.emit_progress(TransferProgressEvent {
                     task_id: task.id,
                     state: TransferState::Cancelled,
-                    bytes_uploaded: task.bytes_uploaded,
+                    bytes_uploaded: bytes,
                     total_bytes: task.total_bytes,
                     speed_bps: 0,
                     eta_seconds: None,
@@ -1324,6 +1722,13 @@ fn is_active_state(state: TransferState) -> bool {
     )
 }
 
+fn is_pausable_state(state: TransferState) -> bool {
+    matches!(
+        state,
+        TransferState::Queued | TransferState::Staging | TransferState::Uploading
+    )
+}
+
 fn remove_staged_file(staged_path: Option<&str>) {
     if let Some(path) = staged_path {
         if !path.is_empty() {
@@ -1352,7 +1757,7 @@ fn sanitize_staging_filename(filename: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1406,6 +1811,43 @@ mod tests {
                 Ok(reader)
             })
         }
+    }
+
+    async fn read_http_req(stream: &mut tokio::net::TcpStream) -> (String, String, String, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = stream.read(&mut chunk).await.expect("read req");
+            assert!(n > 0);
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let mut body = buf[header_end + 4..].to_vec();
+        while body.len() < content_length {
+            let n = stream.read(&mut chunk).await.expect("read req body");
+            assert!(n > 0);
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_length);
+        let first_line = head.lines().next().unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("").to_string();
+        (method, target, head, body)
     }
 
     fn seed_auth(db: &Database, tokens_path: &Path) {
@@ -1509,7 +1951,6 @@ mod tests {
             10,
         );
 
-        // 500 TB file exceeds any local staging disk free bytes while staying within SQLite i64.
         let huge_item = make_media_item("huge.mp4", TransportMode::Mtp, 500_000_000_000_000);
         let created = mgr
             .enqueue_batch(vec![huge_item], &make_destination(), false)
@@ -1560,38 +2001,7 @@ mod tests {
         let srv_handle = tokio::spawn(async move {
             for _ in 0..4 {
                 let (mut stream, _) = listener.accept().await.expect("accept conn");
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let header_end = loop {
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break pos;
-                    }
-                    let n = stream.read(&mut chunk).await.expect("read req");
-                    assert!(n > 0);
-                    buf.extend_from_slice(&chunk[..n]);
-                };
-                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-                let content_length = head
-                    .lines()
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            v.trim().parse::<usize>().ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0);
-                let mut body_len = buf.len() - (header_end + 4);
-                while body_len < content_length {
-                    let n = stream.read(&mut chunk).await.expect("read req body");
-                    assert!(n > 0);
-                    body_len += n;
-                }
-                let first_line = head.lines().next().unwrap_or("");
-                let mut parts = first_line.split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let target = parts.next().unwrap_or("");
+                let (method, target, _, _) = read_http_req(&mut stream).await;
 
                 if method == "GET" && target.starts_with("/drive/v3/files") {
                     let body = if target.contains("dup.mp4") {
@@ -1665,9 +2075,7 @@ mod tests {
         assert_eq!(fresh_row.drive_file_id.as_deref(), Some("new-drive-id"));
         assert_eq!(fresh_row.staged_path, None);
 
-        // Only fresh.mp4 was pulled; dup.mp4 skipped without touching USB
         assert_eq!(media_src.pull_calls.load(Ordering::SeqCst), 1);
-        // Staged temp file was deleted immediately on Completed
         let remaining_files: Vec<_> = std::fs::read_dir(&staging_dir)
             .unwrap()
             .filter_map(Result::ok)
@@ -1729,6 +2137,536 @@ mod tests {
         assert_eq!(updated.staged_path, None);
         assert_eq!(updated.session_uri, None);
         assert!(!staged_file.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_adb_stream_resume_resets_stale_bytes_and_session() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cabledrive-mgr-stream-reset-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let staging_dir = tmp.join("staging");
+        let tokens_path = tmp.join("tokens.dpapi");
+        let db = Arc::new(Database::open_in_memory().expect("open db"));
+        seed_auth(&db, &tokens_path);
+
+        let payload = vec![7u8; 1024];
+        let task = TransferTask {
+            id: "adb-stream-resume-1".to_string(),
+            device_serial: "SER123".to_string(),
+            transport: TransportMode::Adb,
+            device_path: "/sdcard/DCIM/Camera/stream.mp4".to_string(),
+            filename: "stream.mp4".to_string(),
+            mime_type: "video/mp4".to_string(),
+            total_bytes: payload.len() as u64,
+            staged_path: None,
+            destination_folder_id: "folder-abc".to_string(),
+            destination_name: "Camera Roll".to_string(),
+            session_uri: Some("http://127.0.0.1:9/stale-session".to_string()),
+            bytes_uploaded: 512,
+            drive_file_id: None,
+            state: TransferState::Paused,
+            error_message: None,
+            created_at: 1_760_000_000,
+            updated_at: 1_760_000_000,
+        };
+        db.insert_transfer(&task).expect("insert paused adb task");
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock drive server");
+        let addr = listener.local_addr().expect("mock addr");
+        let base_url = format!("http://{addr}");
+        let base_srv = base_url.clone();
+
+        let srv_handle = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.expect("accept POST");
+            let (m1, t1, _, _) = read_http_req(&mut s1).await;
+            assert_eq!(m1, "POST");
+            assert!(t1.starts_with("/upload/drive/v3/files"));
+            let loc = format!("{base_srv}/upload/fresh-stream-sess");
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            s1.write_all(r1.as_bytes()).await.unwrap();
+            let _ = s1.shutdown().await;
+
+            let (mut s2, _) = listener.accept().await.expect("accept PUT");
+            let (m2, t2, h2, b2) = read_http_req(&mut s2).await;
+            assert_eq!(m2, "PUT");
+            assert_eq!(t2, "/upload/fresh-stream-sess");
+            assert!(h2.to_ascii_lowercase().contains("content-range: bytes 0-1023/1024"));
+            assert_eq!(b2.len(), 1024);
+            let body = r#"{"id":"stream-fresh-ok"}"#;
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s2.write_all(r2.as_bytes()).await.unwrap();
+            let _ = s2.shutdown().await;
+        });
+
+        let events = Arc::new(Mutex::new(Vec::<TransferProgressEvent>::new()));
+        let events_cb = Arc::clone(&events);
+        let mgr = TransferManager::with_options(
+            Arc::clone(&db),
+            tokens_path,
+            staging_dir,
+            Arc::new(MockMediaSource::new(payload)),
+            reqwest::Client::new(),
+            Arc::new(move |ev| events_cb.lock().unwrap().push(ev)),
+            Arc::new(|_, _| {}),
+            base_url,
+            10,
+            // < 1 GiB free triggers StreamAdbDirect
+            Arc::new(|_| Ok(500_000_000)),
+        );
+
+        mgr.resume_task("adb-stream-resume-1")
+            .await
+            .expect("resume task");
+
+        srv_handle.await.expect("mock server");
+        for _ in 0..50 {
+            if mgr.active_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let uploading_events: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.state == TransferState::Uploading)
+            .cloned()
+            .collect();
+        assert!(!uploading_events.is_empty());
+        assert_eq!(uploading_events[0].bytes_uploaded, 0);
+
+        let final_row = db.get_transfer("adb-stream-resume-1").unwrap().unwrap();
+        assert_eq!(final_row.state, TransferState::Completed);
+        assert_eq!(final_row.drive_file_id.as_deref(), Some("stream-fresh-ok"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_cancel_during_slow_pull_waits_for_worker_and_prevents_failed_overwrite() {
+        struct SlowFailingPullSource {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl MediaSource for SlowFailingPullSource {
+            fn pull_to_file<'a>(
+                &'a self,
+                _device_serial: &'a str,
+                _transport: TransportMode,
+                _device_path: &'a str,
+                dest_path: &'a Path,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    tokio::fs::write(dest_path, b"partial-pull-bytes")
+                        .await
+                        .expect("write partial staged file");
+                    started.notify_one();
+                    release.notified().await;
+                    Err("simulated pull error after cancel".to_string())
+                })
+            }
+
+            fn open_adb_stream<'a>(
+                &'a self,
+                _device_serial: &'a str,
+                _device_path: &'a str,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<Box<dyn AsyncRead + Unpin + Send>, String>> + Send + 'a>,
+            > {
+                Box::pin(async { Err("unused".to_string()) })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cabledrive-mgr-cancel-race-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let staging_dir = tmp.join("staging");
+        let tokens_path = tmp.join("tokens.dpapi");
+        let db = Arc::new(Database::open_in_memory().expect("open db"));
+        seed_auth(&db, &tokens_path);
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let src = Arc::new(SlowFailingPullSource {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+        let notifs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let notifs_cb = Arc::clone(&notifs);
+
+        let mgr = TransferManager::with_options(
+            Arc::clone(&db),
+            tokens_path,
+            staging_dir.clone(),
+            src,
+            reqwest::Client::new(),
+            Arc::new(|_| {}),
+            Arc::new(move |title, body| notifs_cb.lock().unwrap().push((title, body))),
+            "http://127.0.0.1:9".to_string(),
+            10,
+            Arc::new(|_| Ok(10_000_000_000)),
+        );
+
+        let item = make_media_item("slow.mp4", TransportMode::Mtp, 18);
+        let tasks = mgr
+            .enqueue_batch(vec![item], &make_destination(), false)
+            .await
+            .expect("enqueue slow pull");
+        let task_id = tasks[0].id.clone();
+
+        started.notified().await;
+
+        let mgr_cancel = Arc::clone(&mgr);
+        let tid_cancel = task_id.clone();
+        let cancel_handle = tokio::spawn(async move { mgr_cancel.cancel_task(&tid_cancel).await });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!cancel_handle.is_finished(), "cancel_task must wait for active pull worker");
+
+        release.notify_one();
+        cancel_handle.await.unwrap().expect("cancel_task ok");
+
+        let final_row = db.get_transfer(&task_id).unwrap().unwrap();
+        assert_eq!(final_row.state, TransferState::Cancelled);
+        assert_eq!(final_row.staged_path, None);
+        assert_eq!(final_row.error_message, None);
+        assert!(notifs.lock().unwrap().is_empty());
+
+        let remaining: Vec<_> = std::fs::read_dir(&staging_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(remaining.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_mtp_space_checks_serialize_under_usb_pull_lock() {
+        struct SpaceConsumingPullSource {
+            free_bytes: Arc<AtomicU64>,
+            pull_calls: AtomicUsize,
+        }
+
+        impl MediaSource for SpaceConsumingPullSource {
+            fn pull_to_file<'a>(
+                &'a self,
+                _device_serial: &'a str,
+                _transport: TransportMode,
+                _device_path: &'a str,
+                _dest_path: &'a Path,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                self.pull_calls.fetch_add(1, Ordering::SeqCst);
+                let free = Arc::clone(&self.free_bytes);
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    free.fetch_sub(2_000_000_000, Ordering::SeqCst);
+                    Err("pull aborted after consuming space".to_string())
+                })
+            }
+
+            fn open_adb_stream<'a>(
+                &'a self,
+                _device_serial: &'a str,
+                _device_path: &'a str,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<Box<dyn AsyncRead + Unpin + Send>, String>> + Send + 'a>,
+            > {
+                Box::pin(async { Err("unused".to_string()) })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cabledrive-mgr-mtp-serial-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let staging_dir = tmp.join("staging");
+        let tokens_path = tmp.join("tokens.dpapi");
+        let db = Arc::new(Database::open_in_memory().expect("open db"));
+        seed_auth(&db, &tokens_path);
+
+        let free_bytes = Arc::new(AtomicU64::new(3_500_000_000));
+        let free_bytes_cb = Arc::clone(&free_bytes);
+        let src = Arc::new(SpaceConsumingPullSource {
+            free_bytes: Arc::clone(&free_bytes),
+            pull_calls: AtomicUsize::new(0),
+        });
+
+        let mgr = TransferManager::with_options(
+            Arc::clone(&db),
+            tokens_path,
+            staging_dir,
+            src.clone(),
+            reqwest::Client::new(),
+            Arc::new(|_| {}),
+            Arc::new(|_, _| {}),
+            "http://127.0.0.1:9".to_string(),
+            10,
+            Arc::new(move |_| Ok(free_bytes_cb.load(Ordering::SeqCst))),
+        );
+
+        let item1 = make_media_item("vid1.mp4", TransportMode::Mtp, 2_000_000_000);
+        let item2 = make_media_item("vid2.mp4", TransportMode::Mtp, 2_000_000_000);
+        let tasks = mgr
+            .enqueue_batch(vec![item1, item2], &make_destination(), false)
+            .await
+            .expect("enqueue 2 mtp items");
+
+        for _ in 0..50 {
+            if mgr.active_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(src.pull_calls.load(Ordering::SeqCst), 1);
+        let rows: Vec<_> = tasks
+            .iter()
+            .map(|t| db.get_transfer(&t.id).unwrap().unwrap())
+            .collect();
+        assert!(rows.iter().all(|r| r.state == TransferState::Failed));
+        assert!(rows
+            .iter()
+            .any(|r| r.error_message.as_deref().unwrap_or("").contains("staging folder")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_transfer_manager_rereads_updated_token_after_slow_pull() {
+        struct TokenRotatingPullSource {
+            tokens_path: PathBuf,
+            payload: Vec<u8>,
+        }
+
+        impl MediaSource for TokenRotatingPullSource {
+            fn pull_to_file<'a>(
+                &'a self,
+                _device_serial: &'a str,
+                _transport: TransportMode,
+                _device_path: &'a str,
+                dest_path: &'a Path,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                let tokens_path = self.tokens_path.clone();
+                let data = self.payload.clone();
+                Box::pin(async move {
+                    tokio::fs::write(dest_path, &data)
+                        .await
+                        .map_err(|e| format!("write failed: {e}"))?;
+                    save_tokens(
+                        &tokens_path,
+                        &StoredTokens {
+                            access_token: "fresh-token-after-pull".to_string(),
+                            refresh_token: "1//test-refresh-token".to_string(),
+                            expires_at: chrono::Utc::now().timestamp() + 3600,
+                            account_email: Some("test@example.com".to_string()),
+                            account_name: Some("Test User".to_string()),
+                        },
+                    )?;
+                    Ok(())
+                })
+            }
+
+            fn open_adb_stream<'a>(
+                &'a self,
+                _device_serial: &'a str,
+                _device_path: &'a str,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<Box<dyn AsyncRead + Unpin + Send>, String>> + Send + 'a>,
+            > {
+                Box::pin(async { Err("unused".to_string()) })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cabledrive-mgr-token-refresh-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let staging_dir = tmp.join("staging");
+        let tokens_path = tmp.join("tokens.dpapi");
+        let db = Arc::new(Database::open_in_memory().expect("open db"));
+        seed_auth(&db, &tokens_path);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("mock addr");
+        let base_url = format!("http://{addr}");
+        let base_srv = base_url.clone();
+
+        let srv_handle = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let (method, target, head, _) = read_http_req(&mut stream).await;
+                let has_fresh_auth = head
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer fresh-token-after-pull");
+                assert!(
+                    has_fresh_auth,
+                    "request #{i} ({method} {target}) expected refreshed token, got:\n{head}"
+                );
+                if method == "POST" {
+                    let loc = format!("{base_srv}/upload/sess-tok");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let body = r#"{"id":"drive-tok-ok"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let payload = vec![9u8; 512];
+        let src = Arc::new(TokenRotatingPullSource {
+            tokens_path: tokens_path.clone(),
+            payload: payload.clone(),
+        });
+        let mgr = TransferManager::with_options(
+            Arc::clone(&db),
+            tokens_path,
+            staging_dir,
+            src,
+            reqwest::Client::new(),
+            Arc::new(|_| {}),
+            Arc::new(|_, _| {}),
+            base_url,
+            10,
+            Arc::new(|_| Ok(10_000_000_000)),
+        );
+
+        let item = make_media_item("after_pull.mp4", TransportMode::Mtp, payload.len() as u64);
+        let tasks = mgr
+            .enqueue_batch(vec![item], &make_destination(), false)
+            .await
+            .expect("enqueue");
+
+        srv_handle.await.expect("mock server");
+        for _ in 0..50 {
+            if mgr.active_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let row = db.get_transfer(&tasks[0].id).unwrap().unwrap();
+        assert_eq!(row.state, TransferState::Completed);
+        assert_eq!(row.drive_file_id.as_deref(), Some("drive-tok-ok"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_pause_mid_final_chunk_allows_completion_without_reverting_state() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cabledrive-mgr-pause-final-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let staging_dir = tmp.join("staging");
+        let tokens_path = tmp.join("tokens.dpapi");
+        let db = Arc::new(Database::open_in_memory().expect("open db"));
+        seed_auth(&db, &tokens_path);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("mock addr");
+        let base_url = format!("http://{addr}");
+        let base_srv = base_url.clone();
+
+        let put_started = Arc::new(Notify::new());
+        let put_started_srv = Arc::clone(&put_started);
+        let release_put = Arc::new(Notify::new());
+        let release_put_srv = Arc::clone(&release_put);
+
+        let srv_handle = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.expect("accept POST");
+            let (m1, _, _, _) = read_http_req(&mut s1).await;
+            assert_eq!(m1, "POST");
+            let loc = format!("{base_srv}/upload/sess-final");
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            s1.write_all(r1.as_bytes()).await.unwrap();
+            let _ = s1.shutdown().await;
+
+            let (mut s2, _) = listener.accept().await.expect("accept PUT");
+            let (m2, _, _, _) = read_http_req(&mut s2).await;
+            assert_eq!(m2, "PUT");
+            put_started_srv.notify_one();
+            release_put_srv.notified().await;
+            let body = r#"{"id":"drive-final-ok"}"#;
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s2.write_all(r2.as_bytes()).await.unwrap();
+            let _ = s2.shutdown().await;
+        });
+
+        let payload = vec![5u8; 512];
+        let events = Arc::new(Mutex::new(Vec::<TransferProgressEvent>::new()));
+        let events_cb = Arc::clone(&events);
+        let mgr = TransferManager::with_options(
+            Arc::clone(&db),
+            tokens_path,
+            staging_dir,
+            Arc::new(MockMediaSource::new(payload.clone())),
+            reqwest::Client::new(),
+            Arc::new(move |ev| events_cb.lock().unwrap().push(ev)),
+            Arc::new(|_, _| {}),
+            base_url,
+            10,
+            Arc::new(|_| Ok(10_000_000_000)),
+        );
+
+        let item = make_media_item("final_pause.mp4", TransportMode::Adb, payload.len() as u64);
+        let tasks = mgr
+            .enqueue_batch(vec![item], &make_destination(), false)
+            .await
+            .expect("enqueue");
+        let task_id = tasks[0].id.clone();
+
+        put_started.notified().await;
+        let mgr_pause = Arc::clone(&mgr);
+        let tid_pause = task_id.clone();
+        let pause_handle = tokio::spawn(async move { mgr_pause.pause_task(&tid_pause).await });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!pause_handle.is_finished(), "pause_task must wait for active upload worker");
+
+        release_put.notify_one();
+        pause_handle.await.unwrap().expect("pause_task ok");
+        srv_handle.await.expect("mock server");
+
+        let final_row = db.get_transfer(&task_id).unwrap().unwrap();
+        assert_eq!(final_row.state, TransferState::Completed);
+        assert_eq!(final_row.drive_file_id.as_deref(), Some("drive-final-ok"));
+        assert!(
+            events.lock().unwrap().iter().all(|e| e.state != TransferState::Paused),
+            "Completed final chunk must not transition through Paused"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

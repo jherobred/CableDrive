@@ -286,13 +286,24 @@ pub async fn ensure_valid_access_token(
     config: &OAuthClientConfig,
     tokens_path: &Path,
 ) -> Result<String, String> {
-    let mut tokens = load_tokens(tokens_path)?
+    let tokens = load_tokens(tokens_path)?
         .ok_or_else(|| "Not signed in to Google Drive. Please sign in first.".to_string())?;
 
     let now = chrono::Utc::now().timestamp();
     if tokens.expires_at > now + 60 {
         return Ok(tokens.access_token);
     }
+
+    refresh_access_token(http, config, tokens_path).await
+}
+
+pub async fn refresh_access_token(
+    http: &reqwest::Client,
+    config: &OAuthClientConfig,
+    tokens_path: &Path,
+) -> Result<String, String> {
+    let mut tokens = load_tokens(tokens_path)?
+        .ok_or_else(|| "Not signed in to Google Drive. Please sign in first.".to_string())?;
 
     let resp = http
         .post(GOOGLE_TOKEN_URL)
