@@ -471,6 +471,147 @@ export function ChevronDownIcon({ className = "h-4 w-4", ...props }: IconProps) 
   );
 }
 
+export function ChevronLeftIcon({ className = "h-4 w-4", ...props }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+      {...props}
+    >
+      <path
+        d="M12.5 5L7.5 10L12.5 15"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="square"
+      />
+    </svg>
+  );
+}
+
+export function ChevronRightIcon({ className = "h-4 w-4", ...props }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+      {...props}
+    >
+      <path
+        d="M7.5 5L12.5 10L7.5 15"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="square"
+      />
+    </svg>
+  );
+}
+
+export function RotateRightIcon({ className = "h-4 w-4", ...props }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+      {...props}
+    >
+      <path
+        d="M15.5 10A5.5 5.5 0 1 1 13.85 6.1"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="square"
+      />
+      <path
+        d="M15.75 3.5V7.5H11.75"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="square"
+      />
+    </svg>
+  );
+}
+
+export function InfoIcon({ className = "h-4 w-4", ...props }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+      {...props}
+    >
+      <circle
+        cx="10"
+        cy="10"
+        r="7"
+        stroke="currentColor"
+        strokeWidth="1.6"
+      />
+      <path
+        d="M10 9.25V13.75M10 6.5V6.75"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="square"
+      />
+    </svg>
+  );
+}
+
+export function ZoomInIcon({ className = "h-4 w-4", ...props }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+      {...props}
+    >
+      <circle
+        cx="8.75"
+        cy="8.75"
+        r="5.25"
+        stroke="currentColor"
+        strokeWidth="1.6"
+      />
+      <path
+        d="M12.75 12.75L16.75 16.75M8.75 6.5V11M6.5 8.75H11"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="square"
+      />
+    </svg>
+  );
+}
+
+export function ZoomOutIcon({ className = "h-4 w-4", ...props }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+      {...props}
+    >
+      <circle
+        cx="8.75"
+        cy="8.75"
+        r="5.25"
+        stroke="currentColor"
+        strokeWidth="1.6"
+      />
+      <path
+        d="M12.75 12.75L16.75 16.75M6.5 8.75H11"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="square"
+      />
+    </svg>
+  );
+}
+
 export function UpdateIcon({ className = "h-4 w-4", ...props }: IconProps) {
   return (
     <svg

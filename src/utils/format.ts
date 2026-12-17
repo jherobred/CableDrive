@@ -249,3 +249,61 @@ export function buildEmptyFilterMessage(options: {
   }
   return `No ${noun} found${albumSuffix}.`;
 }
+
+const SPECIAL_PHOTO_EXTENSIONS = new Set([
+  "dng",
+  "heic",
+  "heif",
+  "raw",
+  "arw",
+  "cr2",
+  "cr3",
+  "nef",
+  "orf",
+  "raf",
+  "rw2",
+  "tif",
+  "tiff",
+]);
+
+/** Extracts the normalized lowercase extension from a filename or fallback path. */
+export function getFileExtension(filename: string, fallbackPath?: string): string {
+  const extract = (raw: string | undefined): string => {
+    if (!raw) {
+      return "";
+    }
+    const base = raw.split(/[\\/]/).pop() ?? raw;
+    const dotIndex = base.lastIndexOf(".");
+    if (dotIndex <= 0 || dotIndex === base.length - 1) {
+      return "";
+    }
+    return base.slice(dotIndex + 1).trim().toLowerCase();
+  };
+
+  return extract(filename) || extract(fallbackPath);
+}
+
+/** Returns an uppercase badge label for RAW and special photo formats, or null for standard photos/videos. */
+export function getSpecialPhotoFormatBadge(
+  item: Pick<MediaItem, "mediaType" | "filename" | "devicePath">
+): string | null {
+  if (item.mediaType !== "photo") {
+    return null;
+  }
+  const ext = getFileExtension(item.filename, item.devicePath);
+  if (!ext || !SPECIAL_PHOTO_EXTENSIONS.has(ext)) {
+    return null;
+  }
+  return ext.toUpperCase();
+}
+
+/** Returns a concise uppercase format label for the metadata inspector. */
+export function getMediaFormatLabel(
+  item: Pick<MediaItem, "filename" | "devicePath" | "mimeType">
+): string {
+  const ext = getFileExtension(item.filename, item.devicePath);
+  if (ext) {
+    return ext.toUpperCase();
+  }
+  return item.mimeType || "Unknown";
+}

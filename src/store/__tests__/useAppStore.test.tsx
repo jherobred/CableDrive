@@ -1,6 +1,8 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+  DeviceInfo,
+  MediaItem,
   TransferProgressEvent,
   TransferTask,
   UpdateInfo,
@@ -9,6 +11,9 @@ import { AppStoreProvider, useAppStore } from "../useAppStore";
 
 let progressHandler: ((event: TransferProgressEvent) => void) | null = null;
 const mockCheckForUpdate = vi.fn<() => Promise<UpdateInfo>>();
+const mockGetDevices = vi.fn<() => Promise<DeviceInfo[]>>();
+const mockScanDeviceMedia = vi.fn<(deviceId: string) => Promise<MediaItem[]>>();
+const mockRequestThumbnail = vi.fn<(item: MediaItem) => Promise<string | null>>();
 
 const mockTask: TransferTask = {
   id: "task-1",
@@ -53,10 +58,10 @@ vi.mock("../../api/tauri", () => ({
     ffmpegFound: false,
     ffmpegPath: null,
   },
-  getDevices: vi.fn().mockResolvedValue([]),
+  getDevices: () => mockGetDevices(),
   refreshDevices: vi.fn().mockResolvedValue([]),
-  scanDeviceMedia: vi.fn().mockResolvedValue([]),
-  requestThumbnail: vi.fn().mockResolvedValue(null),
+  scanDeviceMedia: (deviceId: string) => mockScanDeviceMedia(deviceId),
+  requestThumbnail: (item: MediaItem) => mockRequestThumbnail(item),
   getAuthStatus: vi.fn().mockResolvedValue({
     configured: false,
     signedIn: false,
@@ -128,6 +133,12 @@ describe("useAppStore transfer progress sync", () => {
     window.history.replaceState(null, "", "/");
     mockListTransfers.mockReset();
     mockListTransfers.mockResolvedValue([mockTask]);
+    mockGetDevices.mockReset();
+    mockGetDevices.mockResolvedValue([]);
+    mockScanDeviceMedia.mockReset();
+    mockScanDeviceMedia.mockResolvedValue([]);
+    mockRequestThumbnail.mockReset();
+    mockRequestThumbnail.mockResolvedValue(null);
     mockCheckForUpdate.mockReset();
     mockCheckForUpdate.mockResolvedValue({
       currentVersion: "0.1.0",
@@ -267,5 +278,97 @@ describe("useAppStore transfer progress sync", () => {
     demoWithUpdate.unmount();
 
     window.history.replaceState(null, "", "/");
+  });
+
+  it("refreshThumbnail clears a negative cache entry and re-requests the thumbnail", async () => {
+    const vidItem: MediaItem = {
+      id: "vid-refresh-1",
+      deviceSerial: "R5CR123ABC",
+      transport: "adb",
+      devicePath: "/sdcard/DCIM/Camera/Clip.mp4",
+      filename: "Clip.mp4",
+      album: "Camera",
+      mediaType: "video",
+      mimeType: "video/mp4",
+      sizeBytes: 25_000_000,
+      modifiedEpoch: 1765972800,
+      durationMs: 12_000,
+      width: 1920,
+      height: 1080,
+    };
+
+    mockGetDevices.mockResolvedValueOnce([
+      {
+        id: "dev-1",
+        serial: "R5CR123ABC",
+        model: "Pixel 9",
+        transport: "adb",
+        state: "connected",
+        message: null,
+      },
+    ]);
+    mockScanDeviceMedia.mockResolvedValueOnce([vidItem]);
+    mockRequestThumbnail
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce("http://thumb.localhost/vid-refresh-1.jpg");
+
+    function ThumbProbe() {
+      const { mediaItems, thumbnailUrls, requestThumbnailForItem, refreshThumbnail } =
+        useAppStore();
+      const target = mediaItems[0];
+      return (
+        <div>
+          <span data-testid="thumb-val">
+            {target
+              ? thumbnailUrls[target.id] === undefined
+                ? "undefined"
+                : String(thumbnailUrls[target.id])
+              : "none"}
+          </span>
+          <button
+            type="button"
+            onClick={() => target && requestThumbnailForItem(target)}
+          >
+            Request
+          </button>
+          <button
+            type="button"
+            onClick={() => target && refreshThumbnail(target)}
+          >
+            Refresh
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <AppStoreProvider>
+        <ThumbProbe />
+      </AppStoreProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("thumb-val")).toHaveTextContent("undefined");
+    });
+
+    act(() => {
+      screen.getByRole("button", { name: "Request" }).click();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("thumb-val")).toHaveTextContent("null");
+    });
+    expect(mockRequestThumbnail).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      screen.getByRole("button", { name: "Refresh" }).click();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("thumb-val")).toHaveTextContent(
+        "http://thumb.localhost/vid-refresh-1.jpg"
+      );
+    });
+    expect(mockRequestThumbnail).toHaveBeenCalledTimes(2);
   });
 });

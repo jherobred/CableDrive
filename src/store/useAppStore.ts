@@ -133,6 +133,7 @@ export interface AppStoreContextValue {
   selectAllVisible: () => void;
   clearSelection: () => void;
   requestThumbnailForItem: (item: MediaItem) => void;
+  refreshThumbnail: (item: MediaItem) => void;
   clearThumbnailCacheAction: () => Promise<number>;
   resolveFolderAction: (url: string) => Promise<ResolvedFolder>;
   saveDestinationAction: (input: SaveDestinationInput) => Promise<Destination>;
@@ -1004,6 +1005,30 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     [pumpThumbnailQueue]
   );
 
+  const refreshThumbnail = useCallback(
+    (item: MediaItem) => {
+      if (demoMode) {
+        return;
+      }
+      if (thumbUrlsRef.current[item.id]) {
+        return;
+      }
+      if (item.id in thumbUrlsRef.current) {
+        delete thumbUrlsRef.current[item.id];
+        setThumbnailUrls((prev) => {
+          if (!(item.id in prev) || prev[item.id]) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[item.id];
+          return next;
+        });
+      }
+      requestThumbnailForItem(item);
+    },
+    [demoMode, requestThumbnailForItem]
+  );
+
   const clearThumbnailCacheAction = useCallback(async () => {
     if (demoMode) {
       return 24_500_000;
@@ -1612,6 +1637,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       selectAllVisible,
       clearSelection,
       requestThumbnailForItem,
+      refreshThumbnail,
       clearThumbnailCacheAction,
       resolveFolderAction,
       saveDestinationAction,
@@ -1696,6 +1722,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       selectAllVisible,
       clearSelection,
       requestThumbnailForItem,
+      refreshThumbnail,
       clearThumbnailCacheAction,
       resolveFolderAction,
       saveDestinationAction,

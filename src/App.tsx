@@ -307,6 +307,7 @@ function StudioShell() {
 
       <QuickPreviewModal
         item={previewItem}
+        items={filteredMediaItems}
         thumbnailUrl={
           previewItem ? store.thumbnailUrls[previewItem.id] : null
         }
@@ -314,6 +315,8 @@ function StudioShell() {
           previewItem ? store.selectedIds.has(previewItem.id) : false
         }
         onToggleSelect={handleTogglePreviewSelect}
+        onSelectItem={setPreviewItem}
+        onRefreshThumbnail={store.refreshThumbnail}
         onClose={handleClosePreview}
       />
 

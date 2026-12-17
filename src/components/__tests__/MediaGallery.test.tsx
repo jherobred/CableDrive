@@ -318,4 +318,54 @@ describe("MediaGallery", () => {
     const sizeLabel = screen.getByText("1.8 GB");
     expect(sizeLabel).toHaveClass("tabular-nums");
   });
+
+  it("opens preview on double-click and Enter key and displays RAW/special photo badges", async () => {
+    const user = userEvent.setup();
+    const onOpenPreview = vi.fn();
+    const onToggleSelectItem = vi.fn();
+
+    const dngItem = makeItem({
+      id: "raw-1",
+      filename: "IMG_100.dng",
+      devicePath: "/sdcard/DCIM/Camera/IMG_100.dng",
+      mimeType: "image/x-adobe-dng",
+    });
+    const heicItem = makeItem({
+      id: "heic-1",
+      filename: "IMG_101.heic",
+      devicePath: "/sdcard/DCIM/Camera/IMG_101.heic",
+      mimeType: "image/heic",
+    });
+    const jpgItem = makeItem({
+      id: "jpg-1",
+      filename: "IMG_102.jpg",
+      devicePath: "/sdcard/DCIM/Camera/IMG_102.jpg",
+      mimeType: "image/jpeg",
+    });
+
+    render(
+      <MediaGallery
+        {...makeProps({
+          items: [dngItem, heicItem, jpgItem],
+          onOpenPreview,
+          onToggleSelectItem,
+        })}
+      />
+    );
+
+    expect(screen.getByText("DNG")).toBeInTheDocument();
+    expect(screen.getByText("HEIC")).toBeInTheDocument();
+    expect(screen.queryByText("JPG")).not.toBeInTheDocument();
+
+    const dngTile = screen.getByRole("button", { name: /Select IMG_100\.dng/i });
+    await user.dblClick(dngTile);
+    expect(onOpenPreview).toHaveBeenCalledWith(dngItem);
+
+    const heicTile = screen.getByRole("button", { name: /Select IMG_101\.heic/i });
+    heicTile.focus();
+    const selectCallsBeforeEnter = onToggleSelectItem.mock.calls.length;
+    await user.keyboard("{Enter}");
+    expect(onOpenPreview).toHaveBeenCalledWith(heicItem);
+    expect(onToggleSelectItem).toHaveBeenCalledTimes(selectCallsBeforeEnter);
+  });
 });

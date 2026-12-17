@@ -22,6 +22,7 @@ import {
   filterAndSortMedia,
   formatBytes,
   formatDuration,
+  getSpecialPhotoFormatBadge,
   groupMediaByDate,
   type MediaFilter,
   type MediaSortBy,
@@ -134,6 +135,7 @@ function MediaTile({
   const durationLabel =
     item.mediaType === "video" ? formatDuration(item.durationMs) : "";
   const sizeLabel = formatBytes(item.sizeBytes);
+  const specialFormatBadge = getSpecialPhotoFormatBadge(item);
 
   return (
     <div
@@ -149,6 +151,7 @@ function MediaTile({
         aria-pressed={selected}
         aria-label={`${selected ? "Deselect" : "Select"} ${item.filename}`}
         onClick={(e) => onToggleSelectItem(item.id, e.shiftKey)}
+        onDoubleClick={() => onOpenPreview(item)}
         onKeyDown={(e) => onTileKeyDown(e, flatIndex, item)}
         className="relative block h-full w-full overflow-hidden rounded-md text-left"
       >
@@ -183,6 +186,12 @@ function MediaTile({
         >
           <CheckIcon className="h-3.5 w-3.5" />
         </span>
+
+        {specialFormatBadge && (
+          <span className="pointer-events-none absolute bottom-2 left-2 rounded border border-[#262B36] bg-[#0D0F12]/90 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-[#F3F5F8]">
+            {specialFormatBadge}
+          </span>
+        )}
 
         {item.mediaType === "video" && (
           <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-[#0D0F12]/90 px-2 py-1 text-[11px] text-[#F3F5F8]">
@@ -405,7 +414,7 @@ export function MediaGallery({
 
   const handleTileKeyDown = useCallback(
     (e: KeyboardEvent<HTMLButtonElement>, flatIndex: number, item: MediaItem) => {
-      if (e.key === " ") {
+      if (e.key === " " || e.key === "Enter") {
         e.preventDefault();
         onOpenPreview(item);
         return;

@@ -88,6 +88,12 @@ export async function getPreviewFile(item: MediaItem): Promise<string> {
   });
 }
 
+export async function transcodePreviewVideo(item: MediaItem): Promise<string> {
+  return invokeOrFallback("transcode_preview_video", { item }, () => {
+    throw browserPreviewError();
+  });
+}
+
 export async function getAuthStatus(): Promise<AuthStatus> {
   return invokeOrFallback("get_auth_status", undefined, () => DEFAULT_AUTH_STATUS);
 }
