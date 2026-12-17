@@ -50,7 +50,7 @@ npm install
 npm run tauri dev
 ```
 
-Build the designed Windows installer, portable `.exe`, and `SHA256SUMS.txt` into `dist/`:
+Build the designed Windows installer, portable `.exe`, and `SHA256SUMS.txt` into `release/`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1

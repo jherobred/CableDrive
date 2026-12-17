@@ -1,4 +1,4 @@
-# Builds Windows release artifacts for CableDrive into dist/:
+# Builds Windows release artifacts for CableDrive into release/:
 #   CableDrive-Setup-<version>.exe      Designed installer with embedded payload
 #   CableDrive-<version>-portable.exe   Standalone portable executable
 #   SHA256SUMS.txt                      SHA-256 checksums for all artifacts
@@ -61,7 +61,7 @@ Write-Host "Building CableDrive release v$version"
 Push-Location $root
 try {
   Invoke-Native "Build frontend (npm run build)" { npm run build }
-  Invoke-Native "Build CableDrive app (release)" { cargo build --release --locked --manifest-path $tauriCargoPath }
+  Invoke-Native "Build CableDrive app (release with embedded frontend)" { cargo build --release --locked --features custom-protocol --manifest-path $tauriCargoPath }
 } finally {
   Pop-Location
 }
@@ -104,18 +104,18 @@ try {
   Pop-Location
 }
 
-$distDir = Join-Path $root "dist"
-if (Test-Path -LiteralPath $distDir) {
-  Remove-Item -LiteralPath $distDir -Recurse -Force
+$releaseDir = Join-Path $root "release"
+if (Test-Path -LiteralPath $releaseDir) {
+  Remove-Item -LiteralPath $releaseDir -Recurse -Force
 }
-New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
 
 $setupArtifact = "CableDrive-Setup-$version.exe"
 $portableArtifact = "CableDrive-$version-portable.exe"
-Copy-Item -LiteralPath $setupExe -Destination (Join-Path $distDir $setupArtifact)
-Copy-Item -LiteralPath $appExe -Destination (Join-Path $distDir $portableArtifact)
+Copy-Item -LiteralPath $setupExe -Destination (Join-Path $releaseDir $setupArtifact)
+Copy-Item -LiteralPath $appExe -Destination (Join-Path $releaseDir $portableArtifact)
 
-$artifactFiles = Get-ChildItem -LiteralPath $distDir -File | Sort-Object Name
+$artifactFiles = Get-ChildItem -LiteralPath $releaseDir -File | Sort-Object Name
 $sumLines = @()
 $tableRows = @()
 
@@ -129,7 +129,7 @@ foreach ($file in $artifactFiles) {
   }
 }
 
-$sumsPath = Join-Path $distDir "SHA256SUMS.txt"
+$sumsPath = Join-Path $releaseDir "SHA256SUMS.txt"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($sumsPath, ($sumLines -join "`n") + "`n", $utf8NoBom)
 
