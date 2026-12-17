@@ -1,6 +1,7 @@
 pub mod drive;
 pub mod models;
 pub mod storage;
+pub mod transfer;
 
 use tauri::Manager;
 
