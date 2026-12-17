@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'self'; font-src 'self'; script-src 'self'">
+  <title>CableDrive Setup</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="window-shell">
+    <header class="titlebar" id="titlebar">
+      <div class="titlebar-brand">
+        <svg class="brand-mark-sm" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="2.5" y="4.5" width="19" height="15" rx="2" stroke="currentColor" stroke-width="1.75"/>
+          <path d="M2.5 9H21.5" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M7 14.5H13.5M13.5 14.5L11.25 12.25M13.5 14.5L11.25 16.75" stroke="#3B82F6" stroke-width="1.75" stroke-linecap="square"/>
+          <rect x="16" y="12.5" width="3" height="4" fill="#3B82F6"/>
+        </svg>
+        <span class="titlebar-name">CableDrive</span>
+        <span class="titlebar-divider" aria-hidden="true"></span>
+        <span class="titlebar-mode mono tabular-nums" id="titlebar-mode">Setup v0.1.0</span>
+      </div>
+      <div class="window-controls">
+        <button type="button" class="win-btn" id="minimize-btn" data-action="minimize" aria-label="Minimize">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M4.5 10.5H15.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>
+          </svg>
+        </button>
+        <button type="button" class="win-btn win-btn-close" id="close-btn" data-action="close" aria-label="Close">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M5 5L15 15M15 5L5 15" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="workbench">
+      <aside class="brand-rail" aria-label="CableDrive summary">
+        <div class="brand-intro">
+          <div class="brand-lockup">
+            <svg class="brand-mark-lg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="2.5" y="4.5" width="19" height="15" rx="2" stroke="currentColor" stroke-width="1.75"/>
+              <path d="M2.5 9H21.5" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M7 14.5H13.5M13.5 14.5L11.25 12.25M13.5 14.5L11.25 16.75" stroke="#3B82F6" stroke-width="1.75" stroke-linecap="square"/>
+              <rect x="16" y="12.5" width="3" height="4" fill="#3B82F6"/>
+            </svg>
+            <div>
+              <div class="brand-wordmark">CableDrive</div>
+              <div class="brand-tag">Windows USB Media Studio</div>
+            </div>
+          </div>
+          <p class="brand-subtitle">
+            Transfer Android photos and 4K videos over USB to any Google Drive folder.
+          </p>
+        </div>
+
+        <ul class="capability-list">
+          <li class="capability-item">
+            <span class="cap-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" fill="none">
+                <path d="M10 15.5V4.5M10 4.5L7.75 6.75M10 4.5L12.25 6.75" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>
+                <path d="M10 12.5L6.25 10.5V8.5M10 11L13.75 9V7.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/>
+                <circle cx="6.25" cy="7.5" r="1.25" fill="currentColor"/>
+                <rect x="12.75" y="5.75" width="2" height="2" fill="currentColor"/>
+                <circle cx="10" cy="16.5" r="1.5" stroke="currentColor" stroke-width="1.5"/>
+              </svg>
+            </span>
+            <div>
+              <div class="cap-title">ADB Fast Mode + MTP USB</div>
+              <div class="cap-desc">Streams over USB Debugging or Windows MTP automatically.</div>
+            </div>
+          </li>
+          <li class="capability-item">
+            <span class="cap-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" fill="none">
+                <path d="M10 13V4M10 4L6.25 7.75M10 4L13.75 7.75" stroke="currentColor" stroke-width="1.75" stroke-linecap="square"/>
+                <path d="M3.5 13V16.5H16.5V13" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>
+              </svg>
+            </span>
+            <div>
+              <div class="cap-title">Resumable 4K Drive Uploads</div>
+              <div class="cap-desc">Chunked uploads recover across network drops and pauses.</div>
+            </div>
+          </li>
+          <li class="capability-item">
+            <span class="cap-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" fill="none">
+                <path d="M10 3L16 5.5V10.25C16 13.75 13.45 16.25 10 17.25C6.55 16.25 4 13.75 4 10.25V5.5L10 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="miter"/>
+                <path d="M7.25 10.25L9.25 12.25L13 8.25" stroke="currentColor" stroke-width="1.75" stroke-linecap="square"/>
+              </svg>
+            </span>
+            <div>
+              <div class="cap-title">Read-only Phone Access</div>
+              <div class="cap-desc">Copy-only pulls never alter or delete phone media.</div>
+            </div>
+          </li>
+        </ul>
+
+        <footer class="rail-footer">
+          <button type="button" class="rail-link" id="open-license-btn" data-action="openLicense">MIT License</button>
+          <a class="rail-link rail-ext" id="github-link" href="https://github.com/jherobred/CableDrive" target="_blank" rel="noopener noreferrer">
+            <span>GitHub</span>
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M11 3.5H16.5V9M16.25 3.75L9.5 10.5M14.5 12V16.5H3.5V5.5H8" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>
+            </svg>
+          </a>
+        </footer>
+      </aside>
+
+      <main class="action-panel">
+        <!-- Install / Upgrade screen -->
+        <section class="screen" id="screen-install">
+          <div class="screen-head">
+            <h1 id="install-heading">Install CableDrive</h1>
+            <span class="version-pill mono tabular-nums" id="version-pill">v0.1.0</span>
+          </div>
+          <p class="screen-lead" id="install-lead">
+            Installs for your Windows user account without an administrator prompt.
+          </p>
+
+          <div class="field-group">
+            <div class="field-label-row">
+              <label for="install-dir" class="field-label">Install location</label>
+              <span class="size-readout mono tabular-nums" id="disk-size">0.0 MB required</span>
+            </div>
+            <div class="input-row">
+              <input
+                id="install-dir"
+                type="text"
+                class="text-input mono"
+                spellcheck="false"
+                autocomplete="off"
+                aria-describedby="dir-error"
+              >
+              <button type="button" class="btn btn-secondary" id="browse-btn">Browse</button>
+            </div>
+            <p class="field-error" id="dir-error" role="alert" hidden></p>
+          </div>
+
+          <div class="options-box">
+            <label class="check-row" for="opt-desktop">
+              <input id="opt-desktop" type="checkbox" checked>
+              <span class="check-copy">
+                <span class="check-title">Create Desktop shortcut</span>
+                <span class="check-sub">Places a CableDrive shortcut on your Desktop.</span>
+              </span>
+            </label>
+            <label class="check-row" for="opt-autostart">
+              <input id="opt-autostart" type="checkbox">
+              <span class="check-copy">
+                <span class="check-title">Start when Windows starts</span>
+                <span class="check-sub">Launches CableDrive automatically after you sign in.</span>
+              </span>
+            </label>
+          </div>
+
+          <div class="action-footer">
+            <span class="footer-note">Includes Start Menu shortcut</span>
+            <button type="button" class="btn btn-primary" id="install-btn" data-primary>Install</button>
+          </div>
+        </section>
+
+        <!-- Progress screen -->
+        <section class="screen screen-centered" id="screen-progress" hidden>
+          <div class="progress-block">
+            <div class="progress-head">
+              <h1 id="progress-title">Installing CableDrive</h1>
+              <span class="progress-pct mono tabular-nums" id="progress-pct">0%</span>
+            </div>
+            <div
+              class="progress-track"
+              id="progress-track"
+              role="progressbar"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="0"
+              aria-labelledby="progress-title"
+            >
+              <div class="progress-fill" id="progress-bar"></div>
+            </div>
+            <div class="progress-file-card">
+              <span class="progress-file-label">Current file</span>
+              <span class="progress-file mono" id="progress-file">Preparing...</span>
+            </div>
+            <p class="progress-hint">Do not close this window until setup finishes.</p>
+          </div>
+        </section>
+
+        <!-- Complete screen -->
+        <section class="screen" id="screen-complete" hidden>
+          <div class="status-badge status-badge-ok" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none">
+              <path d="M4.5 10.25L8.25 14L15.5 6" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+            </svg>
+          </div>
+          <h1 class="status-heading" id="complete-title">CableDrive is ready</h1>
+          <p class="screen-lead" id="complete-lead"></p>
+
+          <div class="readout-card">
+            <div class="readout-label">Installed location</div>
+            <div class="readout-value mono" id="complete-path"></div>
+          </div>
+
+          <div class="warn-banner" id="complete-note" role="status" hidden>
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M10 3L17.5 16.5H2.5L10 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="miter"/>
+              <path d="M10 8V11.75M10 14V14.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="square"/>
+            </svg>
+            <span id="complete-note-text"></span>
+          </div>
+
+          <div class="action-footer action-footer-end">
+            <button type="button" class="btn btn-secondary" data-action="close">Close</button>
+            <button type="button" class="btn btn-primary" data-action="launch" data-primary>Launch CableDrive</button>
+          </div>
+        </section>
+
+        <!-- Error screen -->
+        <section class="screen" id="screen-error" hidden>
+          <div class="status-badge status-badge-error" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none">
+              <path d="M10 3L17.5 16.5H2.5L10 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="miter"/>
+              <path d="M10 8V11.75M10 14V14.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="square"/>
+            </svg>
+          </div>
+          <h1 class="status-heading" id="error-title">Installation failed</h1>
+          <p class="screen-lead">Setup could not complete the requested operation.</p>
+          <pre class="error-box mono" id="error-text"></pre>
+          <div class="action-footer action-footer-end">
+            <button type="button" class="btn btn-secondary" data-action="close">Close</button>
+            <button type="button" class="btn btn-primary" data-action="retry" data-primary>Try Again</button>
+          </div>
+        </section>
+
+        <!-- Uninstall confirm screen -->
+        <section class="screen" id="screen-uninstall" hidden>
+          <div class="screen-head">
+            <h1>Remove CableDrive</h1>
+            <span class="version-pill mono tabular-nums" id="uninstall-version">v0.1.0</span>
+          </div>
+          <p class="screen-lead">
+            Removes CableDrive, its shortcuts, and Windows startup entry from this computer.
+          </p>
+
+          <div class="readout-card">
+            <div class="readout-label">Installed location</div>
+            <div class="readout-value mono" id="uninstall-path"></div>
+          </div>
+
+          <div class="options-box options-box-compact">
+            <label class="check-row" for="opt-remove-data">
+              <input id="opt-remove-data" type="checkbox">
+              <span class="check-copy">
+                <span class="check-title">Also delete saved bookmarks, settings, and Google sign-in</span>
+                <span class="check-sub">Deletes %LOCALAPPDATA%\CableDrive including encrypted tokens and cache.</span>
+              </span>
+            </label>
+          </div>
+
+          <div class="action-footer action-footer-end">
+            <button type="button" class="btn btn-secondary" data-action="close">Cancel</button>
+            <button type="button" class="btn btn-danger" id="uninstall-btn" data-primary>Uninstall</button>
+          </div>
+        </section>
+
+        <!-- Uninstall complete screen -->
+        <section class="screen" id="screen-removed" hidden>
+          <div class="status-badge status-badge-ok" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none">
+              <path d="M4.5 10.25L8.25 14L15.5 6" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+            </svg>
+          </div>
+          <h1 class="status-heading">CableDrive was removed</h1>
+          <p class="screen-lead" id="removed-lead"></p>
+
+          <div class="warn-banner" id="removed-note" role="status" hidden>
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M10 3L17.5 16.5H2.5L10 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="miter"/>
+              <path d="M10 8V11.75M10 14V14.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="square"/>
+            </svg>
+            <span id="removed-note-text"></span>
+          </div>
+
+          <div class="action-footer action-footer-end">
+            <button type="button" class="btn btn-primary" data-action="close" data-primary>Close</button>
+          </div>
+        </section>
+
+        <!-- License modal -->
+        <div class="modal-backdrop" id="license-backdrop" hidden>
+          <div
+            class="modal-card"
+            id="license-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="license-title"
+          >
+            <div class="modal-head">
+              <h2 id="license-title">MIT License</h2>
+              <button type="button" class="win-btn modal-close" id="close-license-btn" data-action="closeLicense" aria-label="Close license">
+                <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M5 5L15 15M15 5L5 15" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>
+                </svg>
+              </button>
+            </div>
+            <div class="license-body">
+              <p><strong>Copyright (c) 2026 Jhems Robert B. Reduta</strong></p>
+              <p>
+                Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+                associated documentation files (the "Software"), to deal in the Software without restriction,
+                including without limitation the rights to use, copy, modify, merge, publish, distribute,
+                sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+                furnished to do so, subject to the following conditions:
+              </p>
+              <p>
+                The above copyright notice and this permission notice shall be included in all copies or
+                substantial portions of the Software.
+              </p>
+              <p>
+                THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+                BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+                NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+                DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+                OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+              </p>
+              <p>
+                <strong>Bundled Fonts:</strong> Plus Jakarta Sans and IBM Plex Mono are licensed under the
+                SIL Open Font License 1.1. Source code is published on
+                <a class="inline-link" id="license-repo-link" href="https://github.com/jherobred/CableDrive" target="_blank" rel="noopener noreferrer">GitHub</a>.
+              </p>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
