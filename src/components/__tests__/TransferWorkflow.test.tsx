@@ -443,4 +443,50 @@ describe("Transfer workflow components", () => {
     await user.keyboard("{Escape}");
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("moves cancelled transfers out of the active queue into the Cancelled Log tab", async () => {
+    const user = userEvent.setup();
+
+    const activeTask = makeTask({
+      id: "task-live",
+      filename: "Keep_Uploading.mp4",
+      state: "uploading",
+      bytesUploaded: 500_000_000,
+      totalBytes: 1_000_000_000,
+    });
+    const cancelledTask = makeTask({
+      id: "task-cancel",
+      filename: "Stopped_Clip.mov",
+      state: "cancelled",
+      bytesUploaded: 120_000_000,
+      totalBytes: 900_000_000,
+    });
+
+    render(
+      <TransferQueueDrawer
+        open={true}
+        transfers={[activeTask, cancelledTask]}
+        transferSpeeds={{}}
+        activeDestination={makeDestination()}
+        onClose={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onCancel={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+        onClearFinished={vi.fn()}
+      />
+    );
+
+    // Queue tab shows active task only, not cancelled task
+    expect(screen.getByText("Keep_Uploading.mp4")).toBeInTheDocument();
+    expect(screen.queryByText("Stopped_Clip.mov")).not.toBeInTheDocument();
+    expect(screen.getByText("0/1")).toBeInTheDocument();
+
+    // Switch to Cancelled Log tab
+    await user.click(screen.getByRole("tab", { name: /Cancelled Log/i }));
+    expect(screen.getByText("Stopped_Clip.mov")).toBeInTheDocument();
+    expect(screen.queryByText("Keep_Uploading.mp4")).not.toBeInTheDocument();
+  });
 });

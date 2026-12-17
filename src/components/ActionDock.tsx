@@ -46,7 +46,8 @@ export function ActionDock({
   onStartUpload,
   onRequireAuth,
 }: ActionDockProps) {
-  const activeTransfersCount = transfers.filter(isActiveTransfer).length;
+  const queueTransfers = transfers.filter((task) => task.state !== "cancelled");
+  const activeTransfersCount = queueTransfers.filter(isActiveTransfer).length;
   const hasSelection = selectedCount > 0;
   const hasDestination = Boolean(
     activeDestinationId &&
@@ -172,9 +173,10 @@ export function ActionDock({
                 <span className="tabular-nums">{activeTransfersCount}</span>{" "}
                 active)
               </>
-            ) : transfers.length > 0 ? (
+            ) : queueTransfers.length > 0 ? (
               <>
-                Queue (<span className="tabular-nums">{transfers.length}</span>)
+                Queue (
+                <span className="tabular-nums">{queueTransfers.length}</span>)
               </>
             ) : (
               "Queue"
