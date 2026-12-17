@@ -110,14 +110,24 @@ describe("QuickPreviewModal", () => {
     });
     expect(updatedBtn).toHaveFocus();
 
-    expect(screen.getByText("1.8 GB")).toHaveClass("tabular-nums");
-    expect(screen.getByText("3840 x 2160")).toHaveClass("tabular-nums");
-    expect(screen.getByText("04:18")).toHaveClass("tabular-nums");
+    for (const el of screen.getAllByText("1.8 GB")) {
+      expect(el).toHaveClass("tabular-nums");
+    }
+    for (const el of screen.getAllByText("3840 x 2160")) {
+      expect(el).toHaveClass("tabular-nums");
+    }
+    for (const el of screen.getAllByText("04:18")) {
+      expect(el).toHaveClass("tabular-nums");
+    }
 
-    await user.keyboard("i");
     const pathEl = screen.getByText("/sdcard/DCIM/Camera/4K_Clip.mp4");
     expect(pathEl).not.toHaveClass("font-mono");
     expect(pathEl).not.toHaveClass("tabular-nums");
+
+    await user.keyboard("i");
+    expect(
+      screen.queryByText("/sdcard/DCIM/Camera/4K_Clip.mp4")
+    ).not.toBeInTheDocument();
 
     await waitFor(() => {
       expect(document.querySelector("video")).not.toBeNull();
@@ -315,7 +325,13 @@ describe("QuickPreviewModal", () => {
       transform: "translate(0px, 0px) rotate(0deg) scale(1)",
     });
 
-    expect(screen.queryByText("Phone path")).not.toBeInTheDocument();
+    expect(screen.getByText("Album")).toBeInTheDocument();
+    expect(screen.getByText("File size")).toBeInTheDocument();
+    expect(screen.getByText("Phone path")).toBeInTheDocument();
+    expect(screen.getByText("DNG")).toBeInTheDocument();
+    expect(
+      screen.getByText("/sdcard/DCIM/Camera/RAW_042.dng")
+    ).toBeInTheDocument();
 
     await user.keyboard("r");
     expect(img).toHaveStyle({
@@ -335,14 +351,16 @@ describe("QuickPreviewModal", () => {
     });
 
     await user.keyboard("i");
-    expect(screen.getByText("Phone path")).toBeInTheDocument();
-    expect(screen.getByText("DNG")).toBeInTheDocument();
-    expect(
-      screen.getByText("/sdcard/DCIM/Camera/RAW_042.dng")
-    ).toBeInTheDocument();
+    expect(screen.queryByText("Phone path")).not.toBeInTheDocument();
 
     await user.keyboard("I");
+    expect(screen.getByText("Phone path")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Info" }));
     expect(screen.queryByText("Phone path")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Info" }));
+    expect(screen.getByText("Phone path")).toBeInTheDocument();
 
     await user.click(screen.getByTestId("preview-stage"));
     expect(onClose).toHaveBeenCalledTimes(1);

@@ -76,7 +76,7 @@ export function QuickPreviewModal({
   const [videoPlaybackError, setVideoPlaybackError] = useState(false);
   const [transcoding, setTranscoding] = useState(false);
   const [transcodeError, setTranscodeError] = useState<string | null>(null);
-  const [infoOpen, setInfoOpen] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(true);
   const [zoom, setZoom] = useState(MIN_ZOOM);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [rotation, setRotation] = useState(0);
@@ -154,6 +154,7 @@ export function QuickPreviewModal({
   // Stable open/close lifecycle so parent re-renders or prev/next stepping never steal focus.
   useEffect(() => {
     if (!isOpen) {
+      setInfoOpen(true);
       return;
     }
 

@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  applyInPlaceUpdate,
   cancelTransfer,
   checkForUpdate,
   clearCompletedTransfers,
@@ -18,9 +19,9 @@ import {
   DEFAULT_SETTINGS,
   DEFAULT_TOOL_STATUS,
   deleteDestination,
-  downloadAndLaunchUpdate,
   enqueueTransfers,
   getAuthStatus,
+  getCachedThumbnails,
   getDevices,
   getSettings,
   getStagingFreeBytes,
@@ -30,6 +31,8 @@ import {
   listDestinations,
   listTransfers,
   onDeviceChanged,
+  onPhoneMediaDeleted,
+  onScanBatch,
   onScanProgress,
   onTransferProgress,
   onUpdateDownloadProgress,
@@ -96,6 +99,7 @@ export interface AppStoreContextValue {
   mediaFilter: MediaFilter;
   searchQuery: string;
   sortBy: MediaSortBy;
+  groupByDate: boolean;
   destinations: Destination[];
   activeDestinationId: string | null;
   activeDestination: Destination | null;
@@ -114,8 +118,7 @@ export interface AppStoreContextValue {
   thumbnailUrls: Record<string, string | null>;
   updateInfo: UpdateInfo | null;
   checkingUpdate: boolean;
-  updateModalOpen: boolean;
-  setUpdateModalOpen: (open: boolean) => void;
+  updatingUpdate: boolean;
   updateProgress: UpdateDownloadProgress | null;
   updateError: string | null;
   checkForUpdateAction: () => Promise<UpdateInfo | null>;
@@ -127,6 +130,7 @@ export interface AppStoreContextValue {
   setMediaFilter: (filter: MediaFilter) => void;
   setSearchQuery: (query: string) => void;
   setSortBy: (sort: MediaSortBy) => void;
+  setGroupByDate: (grouped: boolean) => void;
   resetFilters: () => void;
   toggleSelectItem: (id: string, shiftKey?: boolean) => void;
   toggleSelectDay: (ids: string[]) => void;
@@ -175,8 +179,40 @@ export interface AppStoreContextValue {
   refreshToolStatus: () => Promise<ToolStatus>;
 }
 
-const MAX_CONCURRENT_THUMBS = 4;
-const MAX_PENDING_THUMBS = 40;
+const MAX_CONCURRENT_THUMBS = 8;
+const MAX_PENDING_THUMBS = 96;
+const GROUP_BY_DATE_STORAGE_KEY = "cabledrive-group-by-date";
+
+function readInitialGroupByDate(): boolean {
+  if (typeof window === "undefined") {
+    return true;
+  }
+  try {
+    const stored = window.localStorage.getItem(GROUP_BY_DATE_STORAGE_KEY);
+    if (stored === "false") {
+      return false;
+    }
+    if (stored === "true") {
+      return true;
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function popLatestQueuedThumb(
+  queue: Map<string, MediaItem>
+): [string, MediaItem] | undefined {
+  let latest: [string, MediaItem] | undefined;
+  for (const entry of queue.entries()) {
+    latest = entry;
+  }
+  if (latest) {
+    queue.delete(latest[0]);
+  }
+  return latest;
+}
 
 function isBrowserDemoMode(): boolean {
   if (typeof window === "undefined") {
@@ -538,7 +574,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [activeDeviceId, setActiveDeviceId] = useState<string | null>(null);
-  const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
+  const [mediaItems, setMediaItemsState] = useState<MediaItem[]>([]);
   const [scanProgress, setScanProgress] = useState<ScanProgressEvent | null>(null);
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -549,6 +585,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const [mediaFilter, setMediaFilter] = useState<MediaFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [sortBy, setSortBy] = useState<MediaSortBy>("newest");
+  const [groupByDate, setGroupByDateState] = useState<boolean>(
+    readInitialGroupByDate
+  );
 
   const [destinations, setDestinations] = useState<Destination[]>([]);
   const [activeDestinationId, setActiveDestinationId] = useState<string | null>(null);
@@ -570,7 +609,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   });
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [updateModalOpen, setUpdateModalOpenState] = useState(false);
+  const [updatingUpdate, setUpdatingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] =
     useState<UpdateDownloadProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -580,9 +619,21 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const activeDeviceIdRef = useRef<string | null>(null);
   activeDeviceIdRef.current = activeDeviceId;
 
+  const mountedRef = useRef(true);
+  const mediaItemsRef = useRef<MediaItem[]>([]);
   const transfersRef = useRef<TransferTask[]>([]);
   const syncingTransfersRef = useRef(false);
   const installingUpdateRef = useRef(false);
+
+  const setMediaItems = useCallback(
+    (next: MediaItem[] | ((prev: MediaItem[]) => MediaItem[])) => {
+      const resolved =
+        typeof next === "function" ? next(mediaItemsRef.current) : next;
+      mediaItemsRef.current = resolved;
+      setMediaItemsState(resolved);
+    },
+    []
+  );
 
   const setTransfers = useCallback((nextTransfers: TransferTask[]) => {
     transfersRef.current = nextTransfers;
@@ -591,6 +642,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
   const lastAnchorIdRef = useRef<string | null>(null);
   const scanSeqRef = useRef(0);
+  const activeScanIdRef = useRef<string | null>(null);
   const lastScannedKeyRef = useRef<string | null>(null);
 
   const thumbEpochRef = useRef(0);
@@ -606,6 +658,47 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     thumbQueueRef.current.clear();
     setThumbnailUrls({});
   }, []);
+
+  const hydrateCachedThumbnails = useCallback(
+    async (items: MediaItem[], epoch: number) => {
+      if (demoMode || items.length === 0) {
+        return;
+      }
+      const missing = items.filter(
+        (item) => thumbUrlsRef.current[item.id] === undefined
+      );
+      if (missing.length === 0) {
+        return;
+      }
+      try {
+        const cached = await getCachedThumbnails(missing);
+        if (
+          !mountedRef.current ||
+          epoch !== thumbEpochRef.current ||
+          !cached ||
+          typeof cached !== "object"
+        ) {
+          return;
+        }
+        const updates: Record<string, string> = {};
+        let hasUpdates = false;
+        for (const [id, url] of Object.entries(cached)) {
+          if (url && thumbUrlsRef.current[id] === undefined) {
+            thumbUrlsRef.current[id] = url;
+            thumbQueueRef.current.delete(id);
+            updates[id] = url;
+            hasUpdates = true;
+          }
+        }
+        if (hasUpdates) {
+          setThumbnailUrls((prev) => ({ ...prev, ...updates }));
+        }
+      } catch {
+        // Ignore cache lookup failure; lazy queue handles on-demand thumbnails
+      }
+    },
+    [demoMode]
+  );
 
   const activeDevice = useMemo(
     () => devices.find((d) => d.id === activeDeviceId) ?? null,
@@ -647,32 +740,40 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         return;
       }
       const seq = ++scanSeqRef.current;
+      const scanId = `scan-${Date.now()}-${seq}`;
+      activeScanIdRef.current = scanId;
       setScanning(true);
       setScanError(null);
       setScanProgress({ scanned: 0, folder: "" });
+      setMediaItems([]);
+      setSelectedIds(new Set());
+      lastAnchorIdRef.current = null;
+      resetThumbnails();
+      const scanThumbEpoch = thumbEpochRef.current;
 
       try {
-        const items = await scanDeviceMedia(deviceId);
+        const items = await scanDeviceMedia(deviceId, scanId);
         if (seq !== scanSeqRef.current || activeDeviceIdRef.current !== deviceId) {
           return;
         }
+        activeScanIdRef.current = null;
         setMediaItems(items);
-        setSelectedIds(new Set());
-        lastAnchorIdRef.current = null;
-        resetThumbnails();
+        void hydrateCachedThumbnails(items, scanThumbEpoch);
       } catch (err) {
         if (seq !== scanSeqRef.current || activeDeviceIdRef.current !== deviceId) {
           return;
         }
+        activeScanIdRef.current = null;
         setScanError(err instanceof Error ? err.message : String(err));
       } finally {
         if (seq === scanSeqRef.current) {
+          activeScanIdRef.current = null;
           setScanning(false);
           setScanProgress(null);
         }
       }
     },
-    [resetThumbnails]
+    [demoMode, hydrateCachedThumbnails, resetThumbnails, setMediaItems]
   );
 
   useEffect(() => {
@@ -681,6 +782,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     }
     if (!activeDevice || activeDevice.state !== "connected") {
       lastScannedKeyRef.current = null;
+      activeScanIdRef.current = null;
       scanSeqRef.current += 1;
       setScanning(false);
       setScanProgress(null);
@@ -698,7 +800,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     }
     lastScannedKeyRef.current = scanKey;
     void runScanForDevice(activeDevice.id);
-  }, [activeDevice, resetThumbnails, runScanForDevice]);
+  }, [activeDevice, demoMode, resetThumbnails, runScanForDevice, setMediaItems]);
 
   const applyDevicesUpdate = useCallback((nextDevices: DeviceInfo[]) => {
     setDevices(nextDevices);
@@ -772,6 +874,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     }
 
     let active = true;
+    mountedRef.current = true;
 
     async function bootstrap() {
       const [
@@ -869,6 +972,102 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       }
     });
 
+    void onScanBatch((event) => {
+      if (!active) {
+        return;
+      }
+      if (!activeScanIdRef.current || event.scanId !== activeScanIdRef.current) {
+        return;
+      }
+      setScanProgress((prev) => {
+        if (prev && prev.scanned > event.scanned) {
+          return prev;
+        }
+        return { scanned: event.scanned, folder: event.folder };
+      });
+      if (event.items.length > 0) {
+        setMediaItems((prev) => {
+          const seen = new Set(prev.map((item) => item.id));
+          const additions: MediaItem[] = [];
+          for (const item of event.items) {
+            if (!seen.has(item.id)) {
+              seen.add(item.id);
+              additions.push(item);
+            }
+          }
+          return additions.length > 0 ? [...prev, ...additions] : prev;
+        });
+        void hydrateCachedThumbnails(event.items, thumbEpochRef.current);
+      }
+    }).then((unlisten) => {
+      if (active) {
+        unlisteners.push(unlisten);
+      } else {
+        unlisten();
+      }
+    });
+
+    void onPhoneMediaDeleted((ev) => {
+      if (!active) {
+        return;
+      }
+      const removedIds = new Set<string>();
+      const nextMedia = mediaItemsRef.current.filter((item) => {
+        const isMatch =
+          item.deviceSerial === ev.deviceSerial &&
+          item.devicePath === ev.devicePath;
+        if (isMatch) {
+          removedIds.add(item.id);
+        }
+        return !isMatch;
+      });
+
+      if (removedIds.size > 0) {
+        setMediaItems(nextMedia);
+        for (const id of removedIds) {
+          thumbQueueRef.current.delete(id);
+        }
+        setSelectedIds((prev) => {
+          let hasDeleted = false;
+          for (const id of removedIds) {
+            if (prev.has(id)) {
+              hasDeleted = true;
+              break;
+            }
+          }
+          if (!hasDeleted) {
+            return prev;
+          }
+          const next = new Set(prev);
+          for (const id of removedIds) {
+            next.delete(id);
+          }
+          return next;
+        });
+        if (lastAnchorIdRef.current && removedIds.has(lastAnchorIdRef.current)) {
+          lastAnchorIdRef.current = null;
+        }
+      }
+
+      setPreviewItem((curr) => {
+        if (
+          curr &&
+          ((curr.deviceSerial === ev.deviceSerial &&
+            curr.devicePath === ev.devicePath) ||
+            removedIds.has(curr.id))
+        ) {
+          return null;
+        }
+        return curr;
+      });
+    }).then((unlisten) => {
+      if (active) {
+        unlisteners.push(unlisten);
+      } else {
+        unlisten();
+      }
+    });
+
     void onTransferProgress((progress) => {
       if (!active) {
         return;
@@ -923,25 +1122,29 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
     return () => {
       active = false;
+      mountedRef.current = false;
       for (const unlisten of unlisteners) {
         unlisten();
       }
     };
-  }, [applyDevicesUpdate, setTransfers]);
+  }, [
+    applyDevicesUpdate,
+    demoMode,
+    hydrateCachedThumbnails,
+    setMediaItems,
+    setTransfers,
+  ]);
 
   const pumpThumbnailQueue = useCallback(() => {
     while (
       activeThumbWorkersRef.current < MAX_CONCURRENT_THUMBS &&
       thumbQueueRef.current.size > 0
     ) {
-      const nextEntry = thumbQueueRef.current.entries().next().value as
-        | [string, MediaItem]
-        | undefined;
+      const nextEntry = popLatestQueuedThumb(thumbQueueRef.current);
       if (!nextEntry) {
         break;
       }
       const [itemId, item] = nextEntry;
-      thumbQueueRef.current.delete(itemId);
 
       if (
         itemId in thumbUrlsRef.current ||
@@ -1068,6 +1271,20 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     lastScannedKeyRef.current = `${activeDevice.id}:${activeDevice.transport}:${activeDevice.state}`;
     await runScanForDevice(activeDevice.id);
   }, [activeDevice, demoMode, runScanForDevice]);
+
+  const setGroupByDate = useCallback((grouped: boolean) => {
+    setGroupByDateState(grouped);
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(
+          GROUP_BY_DATE_STORAGE_KEY,
+          grouped ? "true" : "false"
+        );
+      } catch {
+        // Ignore storage persistence failures in restricted environments
+      }
+    }
+  }, []);
 
   const resetFilters = useCallback(() => {
     setActiveAlbum(null);
@@ -1222,13 +1439,6 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     setModals((prev) => ({ ...prev, queueOpen: open }));
   }, []);
 
-  const setUpdateModalOpen = useCallback((open: boolean) => {
-    setUpdateModalOpenState(open);
-    if (!open && !installingUpdateRef.current) {
-      setUpdateError(null);
-    }
-  }, []);
-
   const checkForUpdateAction = useCallback(async () => {
     if (demoMode) {
       const next: UpdateInfo = isBrowserDemoUpdateFlag()
@@ -1273,6 +1483,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       return;
     }
     installingUpdateRef.current = true;
+    setUpdatingUpdate(true);
     setUpdateError(null);
     setUpdateProgress({
       downloadedBytes: 0,
@@ -1280,12 +1491,13 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       status: "downloading",
     });
     try {
-      await downloadAndLaunchUpdate(updateInfo);
+      await applyInPlaceUpdate(updateInfo);
     } catch (err) {
       setUpdateProgress(null);
       setUpdateError(err instanceof Error ? err.message : String(err));
     } finally {
       installingUpdateRef.current = false;
+      setUpdatingUpdate(false);
     }
   }, [updateInfo]);
 
@@ -1610,6 +1822,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       mediaFilter,
       searchQuery,
       sortBy,
+      groupByDate,
       destinations,
       activeDestinationId,
       activeDestination,
@@ -1628,8 +1841,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       thumbnailUrls,
       updateInfo,
       checkingUpdate,
-      updateModalOpen,
-      setUpdateModalOpen,
+      updatingUpdate,
       updateProgress,
       updateError,
       checkForUpdateAction,
@@ -1641,6 +1853,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       setMediaFilter,
       setSearchQuery,
       setSortBy,
+      setGroupByDate,
       resetFilters,
       toggleSelectItem,
       toggleSelectDay,
@@ -1700,6 +1913,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       mediaFilter,
       searchQuery,
       sortBy,
+      groupByDate,
       destinations,
       activeDestinationId,
       activeDestination,
@@ -1718,14 +1932,14 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       thumbnailUrls,
       updateInfo,
       checkingUpdate,
-      updateModalOpen,
-      setUpdateModalOpen,
+      updatingUpdate,
       updateProgress,
       updateError,
       checkForUpdateAction,
       installUpdateAction,
       refreshDevicesAction,
       rescanActiveDevice,
+      setGroupByDate,
       resetFilters,
       toggleSelectItem,
       toggleSelectDay,

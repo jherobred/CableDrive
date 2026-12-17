@@ -19,9 +19,10 @@ export interface SettingsModalProps {
   currentVersion?: string;
   updateInfo?: UpdateInfo | null;
   checkingUpdate?: boolean;
+  updatingUpdate?: boolean;
   updateCheckError?: string | null;
   onCheckForUpdate?: () => Promise<UpdateInfo | null | void>;
-  onOpenUpdateModal?: () => void;
+  onUpdateNow?: () => void | Promise<void>;
   onClose: () => void;
   onSaveSettings: (settings: AppSettings) => Promise<AppSettings | void>;
   onClearThumbnailCache: () => Promise<number>;
@@ -37,9 +38,10 @@ export function SettingsModal({
   currentVersion = "0.1.0",
   updateInfo = null,
   checkingUpdate = false,
+  updatingUpdate = false,
   updateCheckError = null,
   onCheckForUpdate,
-  onOpenUpdateModal,
+  onUpdateNow,
   onClose,
   onSaveSettings,
   onClearThumbnailCache,
@@ -549,20 +551,13 @@ export function SettingsModal({
                     {updateCheckError}
                   </p>
                 ) : updateInfo?.updateAvailable ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onOpenUpdateModal?.();
-                    }}
-                    className="p-0 text-left text-[11px] font-medium text-[var(--accent)] hover:underline"
-                  >
+                  <p className="m-0 text-[11px] font-medium text-[var(--accent)]">
                     Update{" "}
                     <span className="tabular-nums">
                       v{updateInfo.latestVersion}
                     </span>{" "}
                     available
-                  </button>
+                  </p>
                 ) : (checkedUpdateOnce || updateInfo !== null) ? (
                   <p role="status" className="m-0 text-[11px] text-[var(--status-ok)]">
                     Up to date
@@ -570,14 +565,30 @@ export function SettingsModal({
                 ) : null}
               </div>
 
-              <button
-                type="button"
-                disabled={checkingUpdate || !onCheckForUpdate}
-                onClick={() => void handleCheckForUpdate()}
-                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] disabled:opacity-50"
-              >
-                {checkingUpdate ? "Checking..." : "Check for Updates"}
-              </button>
+              <div className="flex items-center gap-2">
+                {updateInfo?.updateAvailable && (
+                  <button
+                    type="button"
+                    disabled={updatingUpdate}
+                    onClick={() => {
+                      onClose();
+                      void onUpdateNow?.();
+                    }}
+                    className="rounded-md bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                  >
+                    {updatingUpdate ? "Updating..." : "Update Now"}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={checkingUpdate || !onCheckForUpdate}
+                  onClick={() => void handleCheckForUpdate()}
+                  className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] disabled:opacity-50"
+                >
+                  {checkingUpdate ? "Checking..." : "Check for Updates"}
+                </button>
+              </div>
             </section>
           </div>
 

@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   DeviceInfo,
   MediaItem,
+  PhoneMediaDeletedEvent,
+  ScanBatchEvent,
   TransferProgressEvent,
   TransferTask,
   UpdateInfo,
@@ -10,9 +12,16 @@ import type {
 import { AppStoreProvider, useAppStore } from "../useAppStore";
 
 let progressHandler: ((event: TransferProgressEvent) => void) | null = null;
+let scanBatchHandler: ((event: ScanBatchEvent) => void) | null = null;
+let phoneMediaDeletedHandler: ((event: PhoneMediaDeletedEvent) => void) | null =
+  null;
 const mockCheckForUpdate = vi.fn<() => Promise<UpdateInfo>>();
+const mockApplyInPlaceUpdate = vi.fn<(info: UpdateInfo) => Promise<void>>();
 const mockGetDevices = vi.fn<() => Promise<DeviceInfo[]>>();
-const mockScanDeviceMedia = vi.fn<(deviceId: string) => Promise<MediaItem[]>>();
+const mockScanDeviceMedia =
+  vi.fn<(deviceId: string, scanId?: string) => Promise<MediaItem[]>>();
+const mockGetCachedThumbnails =
+  vi.fn<(items: MediaItem[]) => Promise<Record<string, string>>>();
 const mockRequestThumbnail = vi.fn<(item: MediaItem) => Promise<string | null>>();
 
 const mockTask: TransferTask = {
@@ -61,8 +70,15 @@ vi.mock("../../api/tauri", () => ({
   },
   getDevices: () => mockGetDevices(),
   refreshDevices: vi.fn().mockResolvedValue([]),
-  scanDeviceMedia: (deviceId: string) => mockScanDeviceMedia(deviceId),
+  scanDeviceMedia: (deviceId: string, scanId?: string) =>
+    mockScanDeviceMedia(deviceId, scanId),
+  getCachedThumbnails: (items: MediaItem[]) => mockGetCachedThumbnails(items),
   requestThumbnail: (item: MediaItem) => mockRequestThumbnail(item),
+  listDriveFolderMedia: vi.fn().mockResolvedValue({ items: [], nextPageToken: null }),
+  getCachedDriveThumbnails: vi.fn().mockResolvedValue({}),
+  requestDriveThumbnail: vi.fn().mockResolvedValue(null),
+  getDrivePreviewFile: vi.fn(),
+  transcodeDrivePreviewVideo: vi.fn(),
   getAuthStatus: vi.fn().mockResolvedValue({
     configured: false,
     signedIn: false,
@@ -107,9 +123,26 @@ vi.mock("../../api/tauri", () => ({
   clearCompletedTransfers: vi.fn().mockResolvedValue(0),
   saveSettings: vi.fn(),
   checkForUpdate: () => mockCheckForUpdate(),
+  applyInPlaceUpdate: (info: UpdateInfo) => mockApplyInPlaceUpdate(info),
   downloadAndLaunchUpdate: vi.fn().mockResolvedValue(undefined),
   onDeviceChanged: vi.fn().mockResolvedValue(() => {}),
   onScanProgress: vi.fn().mockResolvedValue(() => {}),
+  onScanBatch: vi
+    .fn()
+    .mockImplementation(async (cb: (event: ScanBatchEvent) => void) => {
+      scanBatchHandler = cb;
+      return () => {
+        scanBatchHandler = null;
+      };
+    }),
+  onPhoneMediaDeleted: vi
+    .fn()
+    .mockImplementation(async (cb: (event: PhoneMediaDeletedEvent) => void) => {
+      phoneMediaDeletedHandler = cb;
+      return () => {
+        phoneMediaDeletedHandler = null;
+      };
+    }),
   onUpdateDownloadProgress: vi.fn().mockResolvedValue(() => {}),
   onTransferProgress: vi.fn().mockImplementation(async (cb: (event: TransferProgressEvent) => void) => {
     progressHandler = cb;
@@ -131,6 +164,9 @@ function TransferProbe() {
 describe("useAppStore transfer progress sync", () => {
   beforeEach(() => {
     progressHandler = null;
+    scanBatchHandler = null;
+    phoneMediaDeletedHandler = null;
+    window.localStorage.clear();
     window.history.replaceState(null, "", "/");
     mockListTransfers.mockReset();
     mockListTransfers.mockResolvedValue([mockTask]);
@@ -138,8 +174,12 @@ describe("useAppStore transfer progress sync", () => {
     mockGetDevices.mockResolvedValue([]);
     mockScanDeviceMedia.mockReset();
     mockScanDeviceMedia.mockResolvedValue([]);
+    mockGetCachedThumbnails.mockReset();
+    mockGetCachedThumbnails.mockResolvedValue({});
     mockRequestThumbnail.mockReset();
     mockRequestThumbnail.mockResolvedValue(null);
+    mockApplyInPlaceUpdate.mockReset();
+    mockApplyInPlaceUpdate.mockResolvedValue(undefined);
     mockCheckForUpdate.mockReset();
     mockCheckForUpdate.mockResolvedValue({
       currentVersion: "0.1.0",
@@ -373,5 +413,303 @@ describe("useAppStore transfer progress sync", () => {
       );
     });
     expect(mockRequestThumbnail).toHaveBeenCalledTimes(2);
+  });
+
+  it("streams scan-batch items with disk-cache hydration and removes deleted items on phone-media-deleted", async () => {
+    const item1: MediaItem = {
+      id: "stream-1",
+      deviceSerial: "R5CR123ABC",
+      transport: "adb",
+      devicePath: "/sdcard/DCIM/Camera/IMG_1.jpg",
+      filename: "IMG_1.jpg",
+      album: "Camera",
+      mediaType: "photo",
+      mimeType: "image/jpeg",
+      sizeBytes: 1000,
+      modifiedEpoch: 1765972800,
+      durationMs: null,
+      width: 4000,
+      height: 3000,
+    };
+    const item2: MediaItem = {
+      ...item1,
+      id: "stream-2",
+      devicePath: "/sdcard/DCIM/Camera/IMG_2.jpg",
+      filename: "IMG_2.jpg",
+    };
+
+    mockGetDevices.mockResolvedValueOnce([
+      {
+        id: "dev-1",
+        serial: "R5CR123ABC",
+        model: "Pixel 9",
+        transport: "adb",
+        state: "connected",
+        message: null,
+      },
+    ]);
+
+    let capturedScanId: string | undefined;
+    let resolveScan!: (items: MediaItem[]) => void;
+    mockScanDeviceMedia.mockImplementationOnce((_deviceId, scanId) => {
+      capturedScanId = scanId;
+      return new Promise<MediaItem[]>((resolve) => {
+        resolveScan = resolve;
+      });
+    });
+
+    mockGetCachedThumbnails.mockResolvedValueOnce({
+      "stream-1": "http://thumb.localhost/cached1.jpg",
+    });
+
+    function StreamProbe() {
+      const {
+        mediaItems,
+        scanning,
+        thumbnailUrls,
+        selectedIds,
+        previewItem,
+        toggleSelectItem,
+        setPreviewItem,
+      } = useAppStore();
+      return (
+        <div>
+          <span data-testid="scanning">{String(scanning)}</span>
+          <span data-testid="media-ids">
+            {mediaItems.map((m) => m.id).join(",")}
+          </span>
+          <span data-testid="thumb-1">
+            {thumbnailUrls["stream-1"] ?? "none"}
+          </span>
+          <span data-testid="selected-ids">
+            {Array.from(selectedIds).join(",")}
+          </span>
+          <span data-testid="preview-id">{previewItem?.id ?? "none"}</span>
+          <button
+            type="button"
+            onClick={() => {
+              toggleSelectItem("stream-1");
+              setPreviewItem(mediaItems[0] ?? null);
+            }}
+          >
+            SelectAndPreview
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <AppStoreProvider>
+        <StreamProbe />
+      </AppStoreProvider>
+    );
+
+    await waitFor(() => {
+      expect(mockScanDeviceMedia).toHaveBeenCalledTimes(1);
+    });
+    expect(capturedScanId).toMatch(/^scan-\d+-\d+$/);
+    expect(screen.getByTestId("scanning")).toHaveTextContent("true");
+
+    act(() => {
+      scanBatchHandler?.({
+        scanId: "wrong-scan-id",
+        items: [item2],
+        scanned: 1,
+        folder: "Camera",
+      });
+      scanBatchHandler?.({
+        scanId: capturedScanId!,
+        items: [item1],
+        scanned: 1,
+        folder: "Camera",
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("media-ids")).toHaveTextContent("stream-1");
+      expect(screen.getByTestId("thumb-1")).toHaveTextContent(
+        "http://thumb.localhost/cached1.jpg"
+      );
+    });
+    expect(mockGetCachedThumbnails).toHaveBeenCalledWith([item1]);
+
+    act(() => {
+      resolveScan([item1, item2]);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("scanning")).toHaveTextContent("false");
+      expect(screen.getByTestId("media-ids")).toHaveTextContent(
+        "stream-1,stream-2"
+      );
+    });
+    expect(screen.getByTestId("thumb-1")).toHaveTextContent(
+      "http://thumb.localhost/cached1.jpg"
+    );
+
+    act(() => {
+      screen.getByRole("button", { name: "SelectAndPreview" }).click();
+    });
+    expect(screen.getByTestId("selected-ids")).toHaveTextContent("stream-1");
+    expect(screen.getByTestId("preview-id")).toHaveTextContent("stream-1");
+
+    act(() => {
+      phoneMediaDeletedHandler?.({
+        deviceSerial: "R5CR123ABC",
+        devicePath: "/sdcard/DCIM/Camera/IMG_1.jpg",
+        taskId: "task-del-1",
+      });
+    });
+
+    expect(screen.getByTestId("media-ids")).toHaveTextContent("stream-2");
+    expect(screen.getByTestId("selected-ids")).toHaveTextContent("");
+    expect(screen.getByTestId("preview-id")).toHaveTextContent("none");
+  });
+
+  it("prioritizes most-recently-requested thumbnails with 8 concurrent workers (LIFO)", async () => {
+    const items: MediaItem[] = Array.from({ length: 11 }, (_, idx) => ({
+      id: `m-${idx}`,
+      deviceSerial: "R5CR123ABC",
+      transport: "adb",
+      devicePath: `/sdcard/DCIM/Camera/IMG_${idx}.jpg`,
+      filename: `IMG_${idx}.jpg`,
+      album: "Camera",
+      mediaType: "photo",
+      mimeType: "image/jpeg",
+      sizeBytes: 1000,
+      modifiedEpoch: 1765972800 - idx,
+      durationMs: null,
+      width: 4000,
+      height: 3000,
+    }));
+
+    mockGetDevices.mockResolvedValueOnce([
+      {
+        id: "dev-1",
+        serial: "R5CR123ABC",
+        model: "Pixel 9",
+        transport: "adb",
+        state: "connected",
+        message: null,
+      },
+    ]);
+    mockScanDeviceMedia.mockResolvedValueOnce(items);
+
+    const pendingResolvers = new Map<string, (val: string | null) => void>();
+    const dispatchOrder: string[] = [];
+    mockRequestThumbnail.mockImplementation((item) => {
+      dispatchOrder.push(item.id);
+      return new Promise<string | null>((resolve) => {
+        pendingResolvers.set(item.id, resolve);
+      });
+    });
+
+    function LifoProbe() {
+      const { mediaItems, requestThumbnailForItem } = useAppStore();
+      return (
+        <button
+          type="button"
+          onClick={() => {
+            for (const item of mediaItems) {
+              requestThumbnailForItem(item);
+            }
+          }}
+        >
+          QueueAll
+        </button>
+      );
+    }
+
+    render(
+      <AppStoreProvider>
+        <LifoProbe />
+      </AppStoreProvider>
+    );
+
+    await waitFor(() => {
+      expect(mockScanDeviceMedia).toHaveBeenCalledTimes(1);
+    });
+
+    await act(async () => {
+      screen.getByRole("button", { name: "QueueAll" }).click();
+    });
+
+    // First 8 items fill the 8 concurrent worker slots; items 8, 9, 10 sit queued
+    expect(dispatchOrder).toEqual([
+      "m-0",
+      "m-1",
+      "m-2",
+      "m-3",
+      "m-4",
+      "m-5",
+      "m-6",
+      "m-7",
+    ]);
+
+    // Completing worker 0 should pop from the end of the queue (m-10, not m-8)
+    await act(async () => {
+      pendingResolvers.get("m-0")?.("http://thumb.localhost/0.jpg");
+    });
+
+    expect(dispatchOrder[8]).toBe("m-10");
+  });
+
+  it("persists groupByDate in localStorage and calls applyInPlaceUpdate on installUpdateAction", async () => {
+    const availableInfo: UpdateInfo = {
+      currentVersion: "0.1.2",
+      latestVersion: "0.2.0",
+      updateAvailable: true,
+      releaseUrl: "https://github.com/jherobred/CableDrive/releases/tag/v0.2.0",
+      portableUrl: "https://example.com/CableDrive-0.2.0-portable.exe",
+      portableName: "CableDrive-0.2.0-portable.exe",
+      installerUrl: null,
+      installerName: null,
+      checksumUrl: null,
+      releaseNotes: null,
+    };
+    mockCheckForUpdate.mockResolvedValueOnce(availableInfo);
+
+    function SettingsUpdateProbe() {
+      const { groupByDate, setGroupByDate, installUpdateAction, updateInfo } =
+        useAppStore();
+      return (
+        <div>
+          <span data-testid="grouped">{String(groupByDate)}</span>
+          <span data-testid="has-update">
+            {String(Boolean(updateInfo?.updateAvailable))}
+          </span>
+          <button type="button" onClick={() => setGroupByDate(false)}>
+            SetContinuous
+          </button>
+          <button type="button" onClick={() => void installUpdateAction()}>
+            DoUpdate
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <AppStoreProvider>
+        <SettingsUpdateProbe />
+      </AppStoreProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("has-update")).toHaveTextContent("true");
+    });
+    expect(screen.getByTestId("grouped")).toHaveTextContent("true");
+
+    act(() => {
+      screen.getByRole("button", { name: "SetContinuous" }).click();
+    });
+    expect(screen.getByTestId("grouped")).toHaveTextContent("false");
+    expect(window.localStorage.getItem("cabledrive-group-by-date")).toBe(
+      "false"
+    );
+
+    await act(async () => {
+      screen.getByRole("button", { name: "DoUpdate" }).click();
+    });
+    expect(mockApplyInPlaceUpdate).toHaveBeenCalledWith(availableInfo);
   });
 });

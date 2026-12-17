@@ -6,8 +6,12 @@ import type {
   AuthStatus,
   Destination,
   DeviceInfo,
+  DriveMediaItem,
+  DriveMediaPage,
   MediaItem,
+  PhoneMediaDeletedEvent,
   ResolvedFolder,
+  ScanBatchEvent,
   ScanProgressEvent,
   ToolStatus,
   TransferProgressEvent,
@@ -74,8 +78,21 @@ export async function refreshDevices(): Promise<DeviceInfo[]> {
   return invokeOrFallback("refresh_devices", undefined, () => []);
 }
 
-export async function scanDeviceMedia(deviceId: string): Promise<MediaItem[]> {
-  return invokeOrFallback("scan_device_media", { deviceId }, () => []);
+export async function scanDeviceMedia(
+  deviceId: string,
+  scanId?: string
+): Promise<MediaItem[]> {
+  return invokeOrFallback(
+    "scan_device_media",
+    scanId !== undefined ? { deviceId, scanId } : { deviceId },
+    () => []
+  );
+}
+
+export async function getCachedThumbnails(
+  items: MediaItem[]
+): Promise<Record<string, string>> {
+  return invokeOrFallback("get_cached_thumbnails", { items }, () => ({}));
 }
 
 export async function requestThumbnail(item: MediaItem): Promise<string | null> {
@@ -90,6 +107,45 @@ export async function getPreviewFile(item: MediaItem): Promise<string> {
 
 export async function transcodePreviewVideo(item: MediaItem): Promise<string> {
   return invokeOrFallback("transcode_preview_video", { item }, () => {
+    throw browserPreviewError();
+  });
+}
+
+export async function listDriveFolderMedia(
+  folderId: string,
+  pageToken?: string | null
+): Promise<DriveMediaPage> {
+  return invokeOrFallback(
+    "list_drive_folder_media",
+    { folderId, pageToken: pageToken ?? null },
+    () => ({ items: [], nextPageToken: null })
+  );
+}
+
+export async function getCachedDriveThumbnails(
+  items: DriveMediaItem[]
+): Promise<Record<string, string>> {
+  return invokeOrFallback("get_cached_drive_thumbnails", { items }, () => ({}));
+}
+
+export async function requestDriveThumbnail(
+  item: DriveMediaItem
+): Promise<string | null> {
+  return invokeOrFallback("request_drive_thumbnail", { item }, () => null);
+}
+
+export async function getDrivePreviewFile(
+  item: DriveMediaItem
+): Promise<string> {
+  return invokeOrFallback("get_drive_preview_file", { item }, () => {
+    throw browserPreviewError();
+  });
+}
+
+export async function transcodeDrivePreviewVideo(
+  item: DriveMediaItem
+): Promise<string> {
+  return invokeOrFallback("transcode_drive_preview_video", { item }, () => {
     throw browserPreviewError();
   });
 }
@@ -193,11 +249,17 @@ export async function listTransfers(): Promise<TransferTask[]> {
 export async function enqueueTransfers(
   items: MediaItem[],
   destinationId: string,
-  skipDuplicates: boolean
+  skipDuplicates: boolean,
+  deleteAfterUpload?: boolean
 ): Promise<TransferTask[]> {
   return invokeOrFallback(
     "enqueue_transfers",
-    { items, destinationId, skipDuplicates },
+    {
+      items,
+      destinationId,
+      skipDuplicates,
+      deleteAfterUpload: deleteAfterUpload ?? false,
+    },
     () => {
       throw browserPreviewError();
     }
@@ -281,6 +343,12 @@ export async function checkForUpdate(): Promise<UpdateInfo> {
   }));
 }
 
+export async function applyInPlaceUpdate(info: UpdateInfo): Promise<void> {
+  return invokeOrFallback("apply_in_place_update", { info }, () => {
+    throw browserPreviewError();
+  });
+}
+
 export async function downloadAndLaunchUpdate(info: UpdateInfo): Promise<void> {
   return invokeOrFallback("download_and_launch_update", { info }, () => {
     throw browserPreviewError();
@@ -315,6 +383,28 @@ export async function onScanProgress(
     return () => {};
   }
   return listen<ScanProgressEvent>("scan-progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function onScanBatch(
+  handler: (event: ScanBatchEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<ScanBatchEvent>("scan-batch", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function onPhoneMediaDeleted(
+  handler: (event: PhoneMediaDeletedEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<PhoneMediaDeletedEvent>("phone-media-deleted", (event) => {
     handler(event.payload);
   });
 }

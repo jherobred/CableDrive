@@ -49,10 +49,12 @@ export interface MediaGalleryProps {
   mediaFilter: MediaFilter;
   searchQuery: string;
   sortBy: MediaSortBy;
+  groupByDate?: boolean;
   thumbnailUrls: Record<string, string | null>;
   onMediaFilterChange: (filter: MediaFilter) => void;
   onSearchQueryChange: (query: string) => void;
   onSortByChange: (sort: MediaSortBy) => void;
+  onToggleGroupByDate?: (grouped: boolean) => void;
   onToggleSelectItem: (id: string, shiftKey?: boolean) => void;
   onToggleSelectDay: (ids: string[]) => void;
   onSelectAll: () => void;
@@ -229,10 +231,12 @@ export function MediaGallery({
   mediaFilter,
   searchQuery,
   sortBy,
+  groupByDate = true,
   thumbnailUrls,
   onMediaFilterChange,
   onSearchQueryChange,
   onSortByChange,
+  onToggleGroupByDate,
   onToggleSelectItem,
   onToggleSelectDay,
   onSelectAll,
@@ -296,8 +300,8 @@ export function MediaGallery({
   );
 
   const dateGroups = useMemo(
-    () => groupMediaByDate(visibleItems),
-    [visibleItems]
+    () => (groupByDate ? groupMediaByDate(visibleItems) : []),
+    [groupByDate, visibleItems]
   );
 
   const { rows, tilePositionByFlatIndex } = useMemo(() => {
@@ -308,17 +312,9 @@ export function MediaGallery({
     >();
     let flatIndex = 0;
 
-    for (const group of dateGroups) {
-      const groupIds = group.items.map((item) => item.id);
-      builtRows.push({
-        type: "date-header",
-        key: `hdr:${group.dateKey}`,
-        label: group.label,
-        itemIds: groupIds,
-      });
-
-      for (let i = 0; i < group.items.length; i += columns) {
-        const chunk = group.items.slice(i, i + columns);
+    const appendGridRows = (sourceItems: MediaItem[], keyPrefix: string) => {
+      for (let i = 0; i < sourceItems.length; i += columns) {
+        const chunk = sourceItems.slice(i, i + columns);
         const rowIndex = builtRows.length;
         const rowEntries = chunk.map((item, colIndex) => {
           const entry = { item, flatIndex };
@@ -337,14 +333,30 @@ export function MediaGallery({
 
         builtRows.push({
           type: "grid-row",
-          key: `row:${group.dateKey}:${i}`,
+          key: `row:${keyPrefix}:${i}`,
           items: rowEntries.map((r) => r.entry),
         });
       }
+    };
+
+    if (!groupByDate) {
+      appendGridRows(visibleItems, "continuous");
+      return { rows: builtRows, tilePositionByFlatIndex: positions };
+    }
+
+    for (const group of dateGroups) {
+      const groupIds = group.items.map((item) => item.id);
+      builtRows.push({
+        type: "date-header",
+        key: `hdr:${group.dateKey}`,
+        label: group.label,
+        itemIds: groupIds,
+      });
+      appendGridRows(group.items, group.dateKey);
     }
 
     return { rows: builtRows, tilePositionByFlatIndex: positions };
-  }, [columns, dateGroups]);
+  }, [columns, dateGroups, groupByDate, visibleItems]);
 
   const tileSize = useMemo(
     () => computeTileSize(containerWidth, columns),
@@ -653,6 +665,37 @@ export function MediaGallery({
               <option value="largest">Largest</option>
               <option value="name">Name</option>
             </select>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Grid layout"
+            className="inline-flex rounded-md border border-[#262B36] bg-[#0D0F12] p-0.5"
+          >
+            <button
+              type="button"
+              aria-pressed={groupByDate}
+              onClick={() => onToggleGroupByDate?.(true)}
+              className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                groupByDate
+                  ? "bg-[#2563EB] text-[#F3F5F8]"
+                  : "text-[#9AA3B2] hover:text-[#F3F5F8]"
+              }`}
+            >
+              Dates
+            </button>
+            <button
+              type="button"
+              aria-pressed={!groupByDate}
+              onClick={() => onToggleGroupByDate?.(false)}
+              className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                !groupByDate
+                  ? "bg-[#2563EB] text-[#F3F5F8]"
+                  : "text-[#9AA3B2] hover:text-[#F3F5F8]"
+              }`}
+            >
+              Continuous
+            </button>
           </div>
         </div>
 

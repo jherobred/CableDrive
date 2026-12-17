@@ -11,6 +11,8 @@ import type {
   Destination,
   MediaItem,
   ResolvedFolder,
+  UpdateDownloadProgress,
+  UpdateInfo,
 } from "../types/cabledrive";
 import type { MediaFilter } from "../utils/format";
 import {
@@ -21,6 +23,7 @@ import {
   PhotoIcon,
   PinIcon,
   TrashIcon,
+  UpdateIcon,
   VideoIcon,
 } from "./Icons";
 
@@ -31,6 +34,11 @@ export interface LeftRailProps {
   destinations: Destination[];
   activeDestinationId: string | null;
   authStatus: AuthStatus;
+  updateInfo?: UpdateInfo | null;
+  updating?: boolean;
+  updateProgress?: UpdateDownloadProgress | null;
+  updateError?: string | null;
+  onUpdateNow?: () => void | Promise<void>;
   onMediaFilterChange: (filter: MediaFilter) => void;
   onAlbumChange: (album: string | null) => void;
   onResolveFolder: (url: string) => Promise<ResolvedFolder>;
@@ -64,6 +72,11 @@ export function LeftRail({
   destinations,
   activeDestinationId,
   authStatus,
+  updateInfo = null,
+  updating = false,
+  updateProgress = null,
+  updateError = null,
+  onUpdateNow,
   onMediaFilterChange,
   onAlbumChange,
   onResolveFolder,
@@ -214,16 +227,37 @@ export function LeftRail({
     }
   }
 
+  const showUpdateFooter = updateInfo?.updateAvailable === true;
+  const isUpdating = Boolean(updating || updateProgress !== null);
+  const totalBytes = updateProgress?.totalBytes ?? null;
+  const updatePercent =
+    updateProgress && totalBytes && totalBytes > 0
+      ? Math.min(
+          100,
+          Math.round((updateProgress.downloadedBytes / totalBytes) * 100)
+        )
+      : null;
+  const updateStatus = updateProgress?.status ?? "downloading";
+  const isPostDownload =
+    updateStatus === "verifying" ||
+    updateStatus === "applying" ||
+    updateStatus === "restarting";
+  const progressBarWidth = isPostDownload
+    ? 100
+    : updatePercent !== null
+      ? updatePercent
+      : 15;
+
   return (
     <aside
       aria-label="Media filters and Drive targets"
-      className="flex w-[256px] shrink-0 flex-col overflow-y-auto border-r"
+      className="flex w-[256px] shrink-0 flex-col overflow-hidden border-r"
       style={{
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border-subtle)",
       }}
     >
-      <div className="flex flex-col gap-5 p-3.5">
+      <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-3.5">
         {/* Phone Media */}
         <section aria-labelledby="rail-phone-media-heading">
           <h2
@@ -545,6 +579,86 @@ export function LeftRail({
           </div>
         </section>
       </div>
+
+      {showUpdateFooter && updateInfo && (
+        <div className="shrink-0 border-t border-[var(--border-subtle)] p-3.5">
+          {updateError && (
+            <div
+              role="alert"
+              className="mb-2 rounded-[var(--radius-md)] border border-[var(--status-error)] bg-[var(--bg-elevated)] p-2 text-[11px] leading-relaxed text-[var(--text-primary)]"
+            >
+              <div className="flex items-start gap-1.5">
+                <AlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--status-error)]" />
+                <p className="m-0 min-w-0 break-words">{updateError}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(updateInfo.releaseUrl)}
+                className="mt-1.5 inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline"
+              >
+                <span>View on GitHub</span>
+                <ExternalLinkIcon className="h-3 w-3 shrink-0" />
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            disabled={isUpdating}
+            title={`Update to CableDrive v${updateInfo.latestVersion}`}
+            onClick={() => void onUpdateNow?.()}
+            className="flex w-full items-center justify-between gap-2 rounded-[var(--radius-md)] bg-[var(--accent)] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-75"
+          >
+            {isUpdating ? (
+              <span className="flex items-center gap-2">
+                <UpdateIcon className="h-3.5 w-3.5 shrink-0" />
+                {updateStatus === "verifying" ? (
+                  <span>Verifying...</span>
+                ) : updateStatus === "restarting" ? (
+                  <span>Restarting...</span>
+                ) : updateStatus === "applying" ? (
+                  <span>Applying...</span>
+                ) : updatePercent !== null ? (
+                  <span>
+                    Updating{" "}
+                    <span className="tabular-nums">{updatePercent}%</span>...
+                  </span>
+                ) : (
+                  <span>Updating...</span>
+                )}
+              </span>
+            ) : (
+              <>
+                <span className="flex items-center gap-2">
+                  <UpdateIcon className="h-3.5 w-3.5 shrink-0" />
+                  <span>Update Now</span>
+                </span>
+                <span className="rounded bg-white/15 px-1.5 py-0.5 text-[11px] font-medium text-white">
+                  v<span className="tabular-nums">{updateInfo.latestVersion}</span>
+                </span>
+              </>
+            )}
+          </button>
+
+          {isUpdating && (
+            <div
+              role="progressbar"
+              aria-label="Update download progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={
+                updatePercent ?? (isPostDownload ? 100 : undefined)
+              }
+              className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-canvas)]"
+            >
+              <div
+                className="h-full bg-[var(--accent)] transition-[width] duration-150"
+                style={{ width: `${progressBarWidth}%` }}
+              />
+            </div>
+          )}
+        </div>
+      )}
     </aside>
   );
 }

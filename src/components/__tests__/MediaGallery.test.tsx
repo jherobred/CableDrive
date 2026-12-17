@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { DeviceInfo, MediaItem } from "../../types/cabledrive";
@@ -367,5 +367,94 @@ describe("MediaGallery", () => {
     await user.keyboard("{Enter}");
     expect(onOpenPreview).toHaveBeenCalledWith(heicItem);
     expect(onToggleSelectItem).toHaveBeenCalledTimes(selectCallsBeforeEnter);
+  });
+
+  it("renders continuous grid without date headers when groupByDate is false while keeping sort order", async () => {
+    const user = userEvent.setup();
+    const onToggleGroupByDate = vi.fn();
+    const dec17 = Math.floor(new Date(2026, 11, 17, 15, 0, 0).getTime() / 1000);
+    const dec16 = Math.floor(new Date(2026, 11, 16, 12, 0, 0).getTime() / 1000);
+
+    const items = [
+      makeItem({
+        id: "small-dec17",
+        filename: "Beta.jpg",
+        sizeBytes: 1_000_000,
+        modifiedEpoch: dec17,
+      }),
+      makeItem({
+        id: "largest-dec16",
+        filename: "Alpha.jpg",
+        sizeBytes: 5_000_000,
+        modifiedEpoch: dec16,
+      }),
+      makeItem({
+        id: "mid-dec17",
+        filename: "Gamma.jpg",
+        sizeBytes: 2_000_000,
+        modifiedEpoch: dec17 - 100,
+      }),
+    ];
+
+    render(
+      <MediaGallery
+        {...makeProps({
+          items,
+          sortBy: "largest",
+          groupByDate: false,
+          onToggleGroupByDate,
+        })}
+      />
+    );
+
+    expect(screen.queryByText("Dec 17, 2026")).not.toBeInTheDocument();
+    expect(screen.queryByText("Dec 16, 2026")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Select day/i })
+    ).not.toBeInTheDocument();
+
+    const datesBtn = screen.getByRole("button", { name: "Dates" });
+    const continuousBtn = screen.getByRole("button", { name: "Continuous" });
+    expect(datesBtn).toHaveAttribute("aria-pressed", "false");
+    expect(continuousBtn).toHaveAttribute("aria-pressed", "true");
+
+    const tileButtons = screen.getAllByRole("button", {
+      name: /^Select .+\.jpg$/i,
+    });
+    expect(tileButtons.map((btn) => btn.getAttribute("aria-label"))).toEqual([
+      "Select Alpha.jpg",
+      "Select Gamma.jpg",
+      "Select Beta.jpg",
+    ]);
+
+    await user.click(datesBtn);
+    expect(onToggleGroupByDate).toHaveBeenCalledWith(true);
+  });
+
+  it("displays already scanned items live while scanning is still in progress", () => {
+    const items = [
+      makeItem({ id: "live-1", filename: "IMG_LIVE_1.jpg" }),
+      makeItem({ id: "live-2", filename: "IMG_LIVE_2.jpg" }),
+    ];
+
+    render(
+      <MediaGallery
+        {...makeProps({
+          items,
+          scanning: true,
+          scanProgress: { scanned: 17, folder: "Camera" },
+        })}
+      />
+    );
+
+    const statusBanner = screen.getByRole("status");
+    expect(within(statusBanner).getByText(/Scanning Camera\.\.\./i)).toBeInTheDocument();
+    expect(within(statusBanner).getByText("17")).toHaveClass("tabular-nums");
+    expect(
+      screen.getByRole("button", { name: "Select IMG_LIVE_1.jpg" })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Select IMG_LIVE_2.jpg" })
+    ).toBeInTheDocument();
   });
 });
