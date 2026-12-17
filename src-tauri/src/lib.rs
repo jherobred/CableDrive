@@ -2,6 +2,7 @@ pub mod device;
 pub mod drive;
 pub mod models;
 pub mod storage;
+pub mod thumbs;
 pub mod transfer;
 
 use tauri::Manager;
