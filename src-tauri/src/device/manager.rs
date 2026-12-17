@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, ReadBuf};
@@ -163,11 +163,14 @@ impl AsyncRead for AdbChildStream {
     }
 }
 
+const MEDIASTORE_THUMB_MISS_LIMIT: u8 = 2;
+
 pub struct DeviceManager {
     adb_override: RwLock<Option<String>>,
     wpd: WpdClient,
     cached_devices: RwLock<Option<Vec<DeviceInfo>>>,
     mtp_serial_to_pnp: RwLock<HashMap<String, String>>,
+    mediastore_thumb_misses: Mutex<HashMap<String, u8>>,
 }
 
 impl DeviceManager {
@@ -177,6 +180,7 @@ impl DeviceManager {
             wpd: WpdClient::new(),
             cached_devices: RwLock::new(None),
             mtp_serial_to_pnp: RwLock::new(HashMap::new()),
+            mediastore_thumb_misses: Mutex::new(HashMap::new()),
         }
     }
 
@@ -186,6 +190,10 @@ impl DeviceManager {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = adb_override;
+        self.mediastore_thumb_misses
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     pub fn adb_path(&self) -> Option<PathBuf> {
@@ -214,6 +222,43 @@ impl DeviceManager {
         }
     }
 
+    fn should_skip_mediastore_thumb(&self, serial: &str) -> bool {
+        let key = normalize_serial(serial);
+        let guard = self
+            .mediastore_thumb_misses
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(&key).copied().unwrap_or(0) >= MEDIASTORE_THUMB_MISS_LIMIT
+    }
+
+    fn record_mediastore_thumb_result(&self, serial: &str, found: bool) {
+        let key = normalize_serial(serial);
+        let mut guard = self
+            .mediastore_thumb_misses
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if found {
+            guard.remove(&key);
+        } else {
+            let entry = guard.entry(key).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    fn retain_connected_adb_mediastore_state(&self, adb_devices: &[DeviceInfo]) {
+        let connected: HashSet<String> = adb_devices
+            .iter()
+            .filter(|d| d.state == DeviceConnectionState::Connected)
+            .map(|d| normalize_serial(&d.serial))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut guard = self
+            .mediastore_thumb_misses
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|serial, _| connected.contains(serial));
+    }
+
     pub async fn refresh_devices(&self) -> Vec<DeviceInfo> {
         let adb_future = async {
             match self.adb_path() {
@@ -224,6 +269,7 @@ impl DeviceManager {
         let mtp_future = async { self.wpd.list_devices().await.unwrap_or_default() };
 
         let (adb_devices, mtp_devices) = tokio::join!(adb_future, mtp_future);
+        self.retain_connected_adb_mediastore_state(&adb_devices);
         self.cache_mtp_devices(&mtp_devices, true);
 
         let merged = deduplicate_devices(adb_devices, mtp_devices);
@@ -423,16 +469,21 @@ impl DeviceManager {
     ) -> Result<Option<Vec<u8>>, String> {
         match item.transport {
             TransportMode::Adb => {
+                if self.should_skip_mediastore_thumb(&item.device_serial) {
+                    return Ok(None);
+                }
                 let Some(adb) = self.adb_path() else {
                     return Ok(None);
                 };
-                pull_adb_mediastore_thumbnail(
+                let bytes = pull_adb_mediastore_thumbnail(
                     &adb,
                     &item.device_serial,
                     &item.device_path,
                     item.media_type,
                 )
-                .await
+                .await?;
+                self.record_mediastore_thumb_result(&item.device_serial, bytes.is_some());
+                Ok(bytes)
             }
             TransportMode::Mtp => {
                 let pnp_id = self.resolve_mtp_pnp_id(&item.device_serial).await?;
@@ -573,5 +624,39 @@ mod tests {
             .await;
         assert_eq!(res, Ok(None));
         assert!(!temp_dest.exists());
+    }
+
+    #[test]
+    fn test_mediastore_thumb_misses_short_circuit_and_reset_on_disconnect() {
+        let mgr = DeviceManager::new(None);
+        assert!(!mgr.should_skip_mediastore_thumb("SER123"));
+
+        // First miss does not skip yet; second consecutive miss triggers skip.
+        mgr.record_mediastore_thumb_result("SER123", false);
+        assert!(!mgr.should_skip_mediastore_thumb("SER123"));
+        mgr.record_mediastore_thumb_result("SER123", false);
+        assert!(mgr.should_skip_mediastore_thumb("SER123"));
+
+        // A hit resets the consecutive miss counter.
+        mgr.record_mediastore_thumb_result("SER123", true);
+        assert!(!mgr.should_skip_mediastore_thumb("SER123"));
+
+        // Two misses again -> skip, and stays skipped while SER123 remains connected.
+        mgr.record_mediastore_thumb_result("SER123", false);
+        mgr.record_mediastore_thumb_result("SER123", false);
+        assert!(mgr.should_skip_mediastore_thumb("SER123"));
+        mgr.retain_connected_adb_mediastore_state(&[DeviceInfo {
+            id: "adb:SER123".to_string(),
+            serial: "SER123".to_string(),
+            model: "Pixel".to_string(),
+            transport: TransportMode::Adb,
+            state: DeviceConnectionState::Connected,
+            message: None,
+        }]);
+        assert!(mgr.should_skip_mediastore_thumb("SER123"));
+
+        // Disconnecting resets the skip flag so reconnecting can probe again.
+        mgr.retain_connected_adb_mediastore_state(&[]);
+        assert!(!mgr.should_skip_mediastore_thumb("SER123"));
     }
 }

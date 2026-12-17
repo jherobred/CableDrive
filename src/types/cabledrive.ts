@@ -33,6 +33,26 @@ export interface MediaItem {
   height: number | null;
 }
 
+export interface DriveMediaItem {
+  id: string;
+  folderId: string;
+  filename: string;
+  mediaType: MediaType;
+  mimeType: string;
+  sizeBytes: number;
+  modifiedEpoch: number;
+  durationMs: number | null;
+  width: number | null;
+  height: number | null;
+  thumbnailLink: string | null;
+  webViewLink: string | null;
+}
+
+export interface DriveMediaPage {
+  items: DriveMediaItem[];
+  nextPageToken: string | null;
+}
+
 export interface Destination {
   id: string;
   folderId: string;

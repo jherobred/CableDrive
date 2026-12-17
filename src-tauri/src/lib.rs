@@ -20,6 +20,7 @@ use tauri::{Emitter, Manager, WindowEvent};
 use tokio::io::AsyncRead;
 
 use crate::device::manager::DeviceManager;
+use crate::drive::{client, oauth};
 use crate::models::{DeviceInfo, TransportMode};
 use crate::storage::db::Database;
 use crate::thumbs::engine::{is_valid_cache_filename, ThumbnailEngine, DEFAULT_CACHE_MAX_BYTES};
@@ -81,6 +82,10 @@ pub enum ThumbTarget {
         filename: String,
         content_type: &'static str,
     },
+    DriveStream {
+        file_id: String,
+        content_type: &'static str,
+    },
 }
 
 fn is_lower_hex_64(value: &str) -> bool {
@@ -90,9 +95,52 @@ fn is_lower_hex_64(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn is_valid_drive_file_id(value: &str) -> bool {
+    (10..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn preview_content_type(ext: &str) -> Option<&'static str> {
+    match ext {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "avif" => Some("image/avif"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        "mkv" => Some("video/x-matroska"),
+        "3gp" | "3g2" => Some("video/3gpp"),
+        "avi" => Some("video/x-msvideo"),
+        "ts" | "mts" => Some("video/mp2t"),
+        _ => None,
+    }
+}
+
+fn drive_stream_content_type(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        "mkv" => Some("video/x-matroska"),
+        "3gp" | "3g2" => Some("video/3gpp"),
+        "avi" => Some("video/x-msvideo"),
+        "ts" | "mts" => Some("video/mp2t"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
 const MAX_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Strictly validates `thumb://` request paths, allowing `<64hex>.jpg` or `preview/<64hex>[-compat].<safe_ext>`.
+/// Strictly validates `thumb://` request paths, allowing `<64hex>.jpg`, `preview/<64hex>[-compat].<safe_ext>`, or `drive-stream/<fileId>.<safe_ext>`.
 pub fn parse_thumb_protocol_path(raw_path: &str) -> Option<ThumbTarget> {
     if raw_path.contains('\\')
         || raw_path.contains("..")
@@ -113,24 +161,24 @@ pub fn parse_thumb_protocol_path(raw_path: &str) -> Option<ThumbTarget> {
         if !is_lower_hex_64(hex_stem) {
             return None;
         }
-        let content_type = match ext {
-            "jpg" | "jpeg" => "image/jpeg",
-            "png" => "image/png",
-            "webp" => "image/webp",
-            "gif" => "image/gif",
-            "bmp" => "image/bmp",
-            "avif" => "image/avif",
-            "mp4" | "m4v" => "video/mp4",
-            "mov" => "video/quicktime",
-            "webm" => "video/webm",
-            "mkv" => "video/x-matroska",
-            "3gp" | "3g2" => "video/3gpp",
-            "avi" => "video/x-msvideo",
-            "ts" | "mts" => "video/mp2t",
-            _ => return None,
-        };
+        let content_type = preview_content_type(ext)?;
         return Some(ThumbTarget::Preview {
             filename: preview_file.to_string(),
+            content_type,
+        });
+    }
+
+    if let Some(stream_file) = rel.strip_prefix("drive-stream/") {
+        if stream_file.contains('/') {
+            return None;
+        }
+        let (file_id, ext) = stream_file.split_once('.')?;
+        if !is_valid_drive_file_id(file_id) {
+            return None;
+        }
+        let content_type = drive_stream_content_type(ext)?;
+        return Some(ThumbTarget::DriveStream {
+            file_id: file_id.to_string(),
             content_type,
         });
     }
@@ -206,6 +254,44 @@ fn is_open_ended_byte_range(header: &str) -> bool {
         return false;
     };
     !start_str.trim().is_empty() && end_str.trim().is_empty()
+}
+
+fn normalize_drive_stream_range(range_header: Option<&str>) -> Result<String, ()> {
+    let Some(raw) = range_header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(format!("bytes=0-{}", MAX_RANGE_CHUNK_BYTES - 1));
+    };
+    if !is_bytes_range_header(raw) {
+        return Ok(format!("bytes=0-{}", MAX_RANGE_CHUNK_BYTES - 1));
+    }
+
+    let spec = raw[6..].trim();
+    if spec.contains(',') {
+        return Err(());
+    }
+    let (start_str, end_str) = spec.split_once('-').ok_or(())?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        return Ok(format!("bytes=-{}", suffix.min(MAX_RANGE_CHUNK_BYTES)));
+    }
+
+    let start: u64 = start_str.parse().map_err(|_| ())?;
+    if end_str.is_empty() {
+        let end = start.saturating_add(MAX_RANGE_CHUNK_BYTES - 1);
+        return Ok(format!("bytes={start}-{end}"));
+    }
+
+    let parsed_end: u64 = end_str.parse().map_err(|_| ())?;
+    if parsed_end < start {
+        return Err(());
+    }
+    let clamped_end = parsed_end.min(start.saturating_add(MAX_RANGE_CHUNK_BYTES - 1));
+    Ok(format!("bytes={start}-{clamped_end}"))
 }
 
 pub fn thumb_url(relative_path: &str) -> String {
@@ -299,8 +385,163 @@ fn build_thumb_response(
     )
 }
 
-fn handle_thumb_protocol<R: tauri::Runtime>(
-    ctx: tauri::UriSchemeContext<'_, R>,
+async fn send_drive_stream_request(
+    http: &reqwest::Client,
+    url: &str,
+    method: &Method,
+    access_token: &str,
+    range_value: &str,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let builder = if *method == Method::HEAD {
+        http.head(url)
+    } else {
+        http.get(url)
+    };
+    builder
+        .bearer_auth(access_token)
+        .header(reqwest::header::RANGE, range_value)
+        .send()
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_drive_stream_response(
+    http: &reqwest::Client,
+    base_url: &str,
+    db: &Database,
+    tokens_path: &Path,
+    allow_origin: &str,
+    method: &Method,
+    range_header: Option<&str>,
+    file_id: &str,
+    content_type: &str,
+) -> Response<Vec<u8>> {
+    let Ok(outbound_range) = normalize_drive_stream_range(range_header) else {
+        return build_thumb_response_with_range(
+            allow_origin,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            None,
+            None,
+            None,
+            Some(0),
+            true,
+            Vec::new(),
+        );
+    };
+
+    let Ok(Some(config)) = oauth::load_client_config(db) else {
+        return build_thumb_response(allow_origin, StatusCode::UNAUTHORIZED, None, None, Vec::new());
+    };
+    let Ok(token) = oauth::ensure_valid_access_token(http, &config, tokens_path).await else {
+        return build_thumb_response(allow_origin, StatusCode::UNAUTHORIZED, None, None, Vec::new());
+    };
+
+    let url = format!(
+        "{}/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true",
+        base_url.trim_end_matches('/')
+    );
+    let mut resp = match send_drive_stream_request(http, &url, method, &token, &outbound_range).await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return build_thumb_response(
+                allow_origin,
+                StatusCode::BAD_GATEWAY,
+                None,
+                None,
+                Vec::new(),
+            );
+        }
+    };
+
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if let Ok(refreshed) = oauth::refresh_access_token(http, &config, tokens_path).await {
+            resp = match send_drive_stream_request(
+                http,
+                &url,
+                method,
+                &refreshed,
+                &outbound_range,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    return build_thumb_response(
+                        allow_origin,
+                        StatusCode::BAD_GATEWAY,
+                        None,
+                        None,
+                        Vec::new(),
+                    );
+                }
+            };
+        }
+    }
+
+    let status =
+        StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_range = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let upstream_content_length = resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+
+    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        return build_thumb_response_with_range(
+            allow_origin,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            None,
+            None,
+            content_range.as_deref(),
+            Some(0),
+            true,
+            Vec::new(),
+        );
+    }
+
+    if !status.is_success() {
+        return build_thumb_response(allow_origin, status, None, None, Vec::new());
+    }
+
+    if *method == Method::HEAD {
+        return build_thumb_response_with_range(
+            allow_origin,
+            status,
+            Some(content_type),
+            Some("private, max-age=300"),
+            content_range.as_deref(),
+            upstream_content_length,
+            true,
+            Vec::new(),
+        );
+    }
+
+    let Ok(bytes) = resp.bytes().await else {
+        return build_thumb_response(allow_origin, StatusCode::BAD_GATEWAY, None, None, Vec::new());
+    };
+    let body = bytes.to_vec();
+    let body_len = body.len() as u64;
+
+    build_thumb_response_with_range(
+        allow_origin,
+        status,
+        Some(content_type),
+        Some("private, max-age=300"),
+        content_range.as_deref(),
+        Some(body_len),
+        true,
+        body,
+    )
+}
+
+async fn handle_thumb_protocol_request<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
     request: Request<Vec<u8>>,
 ) -> Response<Vec<u8>> {
     let allow_origin = resolve_thumb_allow_origin(
@@ -339,29 +580,98 @@ fn handle_thumb_protocol<R: tauri::Runtime>(
         return build_thumb_response(allow_origin, StatusCode::BAD_REQUEST, None, None, Vec::new());
     };
 
-    let Some(state) = ctx.app_handle().try_state::<AppState>() else {
+    let Some(state) = app_handle.try_state::<AppState>() else {
         return build_thumb_response(allow_origin, StatusCode::NOT_FOUND, None, None, Vec::new());
     };
 
-    let cache_dir = state.thumb_engine.cache_dir();
-    let (file_path, content_type) = match target {
-        ThumbTarget::Thumbnail { filename } => (cache_dir.join(filename), "image/jpeg"),
+    let range_header = request
+        .headers()
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+
+    match target {
+        ThumbTarget::DriveStream {
+            file_id,
+            content_type,
+        } => {
+            serve_drive_stream_response(
+                &state.http,
+                client::GOOGLE_API_BASE,
+                &state.db,
+                &state.tokens_path,
+                allow_origin,
+                request.method(),
+                range_header.as_deref(),
+                &file_id,
+                content_type,
+            )
+            .await
+        }
+        ThumbTarget::Thumbnail { filename } => {
+            let file_path = state.thumb_engine.cache_dir().join(filename);
+            let method = request.method().clone();
+            let allow = allow_origin.to_string();
+            tokio::task::spawn_blocking(move || {
+                serve_thumb_file_response(
+                    &allow,
+                    &method,
+                    range_header.as_deref(),
+                    &file_path,
+                    "image/jpeg",
+                )
+            })
+            .await
+            .unwrap_or_else(|_| {
+                build_thumb_response(
+                    allow_origin,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    None,
+                    None,
+                    Vec::new(),
+                )
+            })
+        }
         ThumbTarget::Preview {
             filename,
             content_type,
-        } => (cache_dir.join("preview").join(filename), content_type),
-    };
+        } => {
+            let file_path = state.thumb_engine.cache_dir().join("preview").join(filename);
+            let method = request.method().clone();
+            let allow = allow_origin.to_string();
+            tokio::task::spawn_blocking(move || {
+                serve_thumb_file_response(
+                    &allow,
+                    &method,
+                    range_header.as_deref(),
+                    &file_path,
+                    content_type,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| {
+                build_thumb_response(
+                    allow_origin,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    None,
+                    None,
+                    Vec::new(),
+                )
+            })
+        }
+    }
+}
 
-    serve_thumb_file_response(
-        allow_origin,
-        request.method(),
-        request
-            .headers()
-            .get(header::RANGE)
-            .and_then(|value| value.to_str().ok()),
-        &file_path,
-        content_type,
-    )
+fn handle_thumb_protocol<R: tauri::Runtime>(
+    ctx: tauri::UriSchemeContext<'_, R>,
+    request: Request<Vec<u8>>,
+    responder: tauri::UriSchemeResponder,
+) {
+    let app_handle = ctx.app_handle().clone();
+    tauri::async_runtime::spawn(async move {
+        let response = handle_thumb_protocol_request(&app_handle, request).await;
+        responder.respond(response);
+    });
 }
 
 fn serve_thumb_file_response(
@@ -501,7 +811,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        .register_uri_scheme_protocol("thumb", handle_thumb_protocol)
+        .register_asynchronous_uri_scheme_protocol("thumb", handle_thumb_protocol)
         .setup(|app| {
             updater::cleanup_stale_old_exe();
             let data_dir = storage::app_data_dir()?;
@@ -620,9 +930,15 @@ pub fn run() {
             commands::get_devices,
             commands::refresh_devices,
             commands::scan_device_media,
+            commands::get_cached_thumbnails,
             commands::request_thumbnail,
             commands::get_preview_file,
             commands::transcode_preview_video,
+            commands::list_drive_folder_media,
+            commands::get_cached_drive_thumbnails,
+            commands::request_drive_thumbnail,
+            commands::get_drive_preview_file,
+            commands::transcode_drive_preview_video,
             commands::get_auth_status,
             commands::import_oauth_client_json,
             commands::save_oauth_client_manual,
@@ -919,6 +1235,206 @@ mod tests {
             Some("bytes */5242880")
         );
         assert!(oob.body().is_empty());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_parse_thumb_protocol_path_drive_stream_valid_and_traversal() {
+        assert_eq!(
+            parse_thumb_protocol_path("/drive-stream/1AbCdEfGhIjKlMnOp.mp4"),
+            Some(ThumbTarget::DriveStream {
+                file_id: "1AbCdEfGhIjKlMnOp".to_string(),
+                content_type: "video/mp4",
+            })
+        );
+        assert_eq!(
+            parse_thumb_protocol_path("/drive-stream/1Ab_Cd-EfGhIjKlMnOp.mov"),
+            Some(ThumbTarget::DriveStream {
+                file_id: "1Ab_Cd-EfGhIjKlMnOp".to_string(),
+                content_type: "video/quicktime",
+            })
+        );
+
+        assert_eq!(
+            parse_thumb_protocol_path("/drive-stream/../secret.mp4"),
+            None
+        );
+        assert_eq!(
+            parse_thumb_protocol_path("/drive-stream/1AbCdEfGhIjKlMnOp.exe"),
+            None
+        );
+        assert_eq!(
+            parse_thumb_protocol_path("/drive-stream/short.mp4"),
+            None
+        );
+        assert_eq!(
+            parse_thumb_protocol_path("/drive-stream/1AbCdEfGhIjKlMnOp/extra.mp4"),
+            None
+        );
+        assert_eq!(
+            parse_thumb_protocol_path("/drive-stream/1AbCdEfGhIjKlMnOp%2e.mp4"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_normalize_drive_stream_range_cases() {
+        assert_eq!(
+            normalize_drive_stream_range(None),
+            Ok("bytes=0-4194303".to_string())
+        );
+        assert_eq!(
+            normalize_drive_stream_range(Some("bytes=0-")),
+            Ok("bytes=0-4194303".to_string())
+        );
+        assert_eq!(
+            normalize_drive_stream_range(Some("bytes=10485760-")),
+            Ok("bytes=10485760-14680063".to_string())
+        );
+        assert_eq!(
+            normalize_drive_stream_range(Some("bytes=100-199")),
+            Ok("bytes=100-199".to_string())
+        );
+        assert_eq!(
+            normalize_drive_stream_range(Some("bytes=0-99999999")),
+            Ok("bytes=0-4194303".to_string())
+        );
+        assert_eq!(
+            normalize_drive_stream_range(Some("bytes=-500")),
+            Ok("bytes=-500".to_string())
+        );
+        assert_eq!(normalize_drive_stream_range(Some("bytes=200-100")), Err(()));
+        assert_eq!(normalize_drive_stream_range(Some("bytes=-0")), Err(()));
+    }
+
+    #[tokio::test]
+    async fn test_serve_drive_stream_response_rewrites_range_and_handles_416() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let cfg = oauth::OAuthClientConfig {
+            client_id: "client-id-1".to_string(),
+            client_secret: "client-secret-1".to_string(),
+        };
+        oauth::save_client_config(&db, &cfg).expect("save client config");
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "cabledrive-stream-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let tokens_path = temp_dir.join("tokens.dpapi");
+        crate::storage::vault::save_tokens(
+            &tokens_path,
+            &crate::storage::vault::StoredTokens {
+                access_token: "valid-token".to_string(),
+                refresh_token: "refresh-token-1".to_string(),
+                expires_at: chrono::Utc::now().timestamp() + 3600,
+                account_email: None,
+                account_name: None,
+            },
+        )
+        .expect("save tokens");
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock drive server");
+        let addr = listener.local_addr().expect("mock addr");
+        let seen_requests = Arc::new(AtomicUsize::new(0));
+        let seen_clone = Arc::clone(&seen_requests);
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.expect("read request");
+                seen_clone.fetch_add(1, Ordering::SeqCst);
+                captured.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                if idx == 0 {
+                    let body = b"0123456789abcdef";
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-15/10485760\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).await.expect("write hdr");
+                    stream.write_all(body).await.expect("write body");
+                } else {
+                    let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10485760\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).await.expect("write 416");
+                }
+                let _ = stream.shutdown().await;
+            }
+            captured
+        });
+
+        let http = reqwest::Client::new();
+        let response = serve_drive_stream_response(
+            &http,
+            &format!("http://{addr}"),
+            &db,
+            &tokens_path,
+            "http://tauri.localhost",
+            &Method::GET,
+            Some("bytes=0-"),
+            "1AbCdEfGhIjKlMnOp",
+            "video/mp4",
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 0-15/10485760")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("video/mp4")
+        );
+        assert_eq!(response.body().as_slice(), b"0123456789abcdef");
+
+        let response_416 = serve_drive_stream_response(
+            &http,
+            &format!("http://{addr}"),
+            &db,
+            &tokens_path,
+            "http://tauri.localhost",
+            &Method::GET,
+            Some("bytes=99999999-"),
+            "1AbCdEfGhIjKlMnOp",
+            "video/mp4",
+        )
+        .await;
+        assert_eq!(response_416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            response_416
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes */10485760")
+        );
+        assert!(response_416.body().is_empty());
+
+        let captured = server.await.unwrap();
+        assert_eq!(seen_requests.load(Ordering::SeqCst), 2);
+        assert!(captured[0].contains("/drive/v3/files/1AbCdEfGhIjKlMnOp?alt=media&supportsAllDrives=true"));
+        assert!(captured[0].to_ascii_lowercase().contains("authorization: bearer valid-token"));
+        assert!(captured[0].to_ascii_lowercase().contains("range: bytes=0-4194303"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

@@ -54,6 +54,30 @@ pub struct MediaItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DriveMediaItem {
+    pub id: String,
+    pub folder_id: String,
+    pub filename: String,
+    pub media_type: MediaType,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub modified_epoch: i64,
+    pub duration_ms: Option<u64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub thumbnail_link: Option<String>,
+    pub web_view_link: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveMediaPage {
+    pub items: Vec<DriveMediaItem>,
+    pub next_page_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Destination {
     pub id: String,
     pub folder_id: String,
@@ -435,6 +459,46 @@ mod tests {
             serde_json::from_value::<UpdateDownloadProgress>(dl_json)
                 .expect("deserialize UpdateDownloadProgress"),
             dl_progress
+        );
+
+        let drive_item = DriveMediaItem {
+            id: "1AbCdEfGhIjKlMnOp".to_string(),
+            folder_id: "1ParentFolderId123".to_string(),
+            filename: "IMG_001.jpg".to_string(),
+            media_type: MediaType::Photo,
+            mime_type: "image/jpeg".to_string(),
+            size_bytes: 2_097_152,
+            modified_epoch: 1_760_000_123,
+            duration_ms: None,
+            width: Some(4032),
+            height: Some(3024),
+            thumbnail_link: Some("https://lh3.googleusercontent.com/thumb=s220".to_string()),
+            web_view_link: Some("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view".to_string()),
+        };
+        let drive_page = DriveMediaPage {
+            items: vec![drive_item],
+            next_page_token: Some("page-tok-2".to_string()),
+        };
+        let page_json = serde_json::to_value(&drive_page).expect("serialize DriveMediaPage");
+        let page_obj = page_json.as_object().expect("DriveMediaPage JSON object");
+        assert!(page_obj.contains_key("nextPageToken"));
+        let items_arr = page_obj
+            .get("items")
+            .and_then(|v| v.as_array())
+            .expect("DriveMediaPage items array");
+        let first_item = items_arr[0].as_object().expect("DriveMediaItem JSON object");
+        assert!(first_item.contains_key("folderId"));
+        assert!(first_item.contains_key("mediaType"));
+        assert!(first_item.contains_key("mimeType"));
+        assert!(first_item.contains_key("sizeBytes"));
+        assert!(first_item.contains_key("modifiedEpoch"));
+        assert!(first_item.contains_key("durationMs"));
+        assert!(first_item.contains_key("thumbnailLink"));
+        assert!(first_item.contains_key("webViewLink"));
+        assert_eq!(
+            serde_json::from_value::<DriveMediaPage>(page_json)
+                .expect("deserialize DriveMediaPage"),
+            drive_page
         );
     }
 }

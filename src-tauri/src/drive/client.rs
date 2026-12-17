@@ -2,8 +2,9 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use url::Url;
 
+use crate::device::transport::classify_media_extension;
 use crate::drive::url_parser::extract_folder_id;
-use crate::models::ResolvedFolder;
+use crate::models::{DriveMediaItem, DriveMediaPage, MediaType, ResolvedFolder};
 
 pub const GOOGLE_API_BASE: &str = "https://www.googleapis.com";
 
@@ -45,8 +46,262 @@ struct DriveVerifyFileResponse {
     trashed: Option<bool>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveMediaListResponse {
+    next_page_token: Option<String>,
+    files: Option<Vec<DriveMediaFileRecord>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveMediaFileRecord {
+    id: String,
+    name: Option<String>,
+    mime_type: Option<String>,
+    size: Option<serde_json::Value>,
+    modified_time: Option<String>,
+    created_time: Option<String>,
+    thumbnail_link: Option<String>,
+    web_view_link: Option<String>,
+    image_media_metadata: Option<DriveImageMediaMetadata>,
+    video_media_metadata: Option<DriveVideoMediaMetadata>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveImageMediaMetadata {
+    width: Option<serde_json::Value>,
+    height: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveVideoMediaMetadata {
+    width: Option<serde_json::Value>,
+    height: Option<serde_json::Value>,
+    duration_millis: Option<serde_json::Value>,
+}
+
 pub fn escape_drive_query_literal(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+/// Rewrites Google thumbnail URL size suffixes (e.g. `=s220` or `=w220-h165`) to `=s{max_edge}`.
+pub fn upgrade_drive_thumbnail_link(url: &str, max_edge: u32) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (path_part, query_part) = match trimmed.find(['?', '#']) {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let segment_start = path_part.rfind('/').map(|i| i + 1).unwrap_or(0);
+    let last_segment = &path_part[segment_start..];
+    if let Some(eq_rel) = last_segment.rfind('=') {
+        let modifier = &last_segment[eq_rel + 1..];
+        let mut chars = modifier.chars();
+        let is_size_modifier = matches!(chars.next(), Some('s' | 'w' | 'h'))
+            && chars.next().is_some_and(|c| c.is_ascii_digit());
+        if is_size_modifier {
+            let eq_abs = segment_start + eq_rel;
+            return format!("{}=s{max_edge}{query_part}", &path_part[..eq_abs]);
+        }
+    }
+    trimmed.to_string()
+}
+
+fn parse_rfc3339_epoch(value: Option<&str>) -> Option<i64> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp())
+}
+
+fn classify_drive_media(filename: &str, mime_type: Option<&str>) -> Option<(MediaType, String)> {
+    let clean_mime = mime_type.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(mime) = clean_mime {
+        let lower = mime.to_ascii_lowercase();
+        if lower.starts_with("video/") {
+            return Some((MediaType::Video, lower));
+        }
+        if lower.starts_with("image/") {
+            return Some((MediaType::Photo, lower));
+        }
+    }
+
+    let (media_type, canonical_mime) = classify_media_extension(filename)?;
+    let resolved_mime = match clean_mime {
+        Some(mime) if !mime.eq_ignore_ascii_case("application/octet-stream") => {
+            mime.to_string()
+        }
+        _ => canonical_mime.to_string(),
+    };
+    Some((media_type, resolved_mime))
+}
+
+pub async fn list_folder_media(
+    http: &reqwest::Client,
+    base_url: &str,
+    access_token: &str,
+    folder_id: &str,
+    page_token: Option<&str>,
+) -> Result<DriveMediaPage, String> {
+    let clean_folder_id = folder_id.trim();
+    if clean_folder_id.is_empty() {
+        return Err("Google Drive folder ID must not be empty.".to_string());
+    }
+
+    let base = base_url.trim_end_matches('/');
+    let escaped_folder_id = escape_drive_query_literal(clean_folder_id);
+    let query = format!(
+        "'{escaped_folder_id}' in parents and trashed=false and (mimeType contains 'image/' or mimeType contains 'video/' or name contains '.dng' or name contains '.DNG' or name contains '.heic' or name contains '.HEIC' or name contains '.mov' or name contains '.MOV')"
+    );
+
+    let mut url = Url::parse(&format!("{base}/drive/v3/files"))
+        .map_err(|e| format!("failed to build Google Drive media list URL: {e}"))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs
+            .append_pair("q", &query)
+            .append_pair(
+                "fields",
+                "nextPageToken,files(id,name,mimeType,size,modifiedTime,createdTime,thumbnailLink,webViewLink,imageMediaMetadata(width,height),videoMediaMetadata(width,height,durationMillis))",
+            )
+            .append_pair("pageSize", "100")
+            .append_pair("orderBy", "modifiedTime desc")
+            .append_pair("supportsAllDrives", "true")
+            .append_pair("includeItemsFromAllDrives", "true");
+        if let Some(token) = page_token.map(str::trim).filter(|s| !s.is_empty()) {
+            pairs.append_pair("pageToken", token);
+        }
+    }
+
+    let resp = http
+        .get(url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| format!("failed to list Google Drive folder media: {e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(match status {
+            StatusCode::UNAUTHORIZED => {
+                "Google Drive authentication expired. Please sign in again.".to_string()
+            }
+            StatusCode::FORBIDDEN => {
+                "Access denied to this Google Drive folder.".to_string()
+            }
+            StatusCode::NOT_FOUND => {
+                "Google Drive folder not found. Check the link or make sure your account has access."
+                    .to_string()
+            }
+            _ => format!("Google Drive folder media list error ({status}): {body}"),
+        });
+    }
+
+    let list: DriveMediaListResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("failed to parse Google Drive folder media list: {e}"))?;
+
+    let mut items = Vec::new();
+    for file in list.files.unwrap_or_default() {
+        let id = file.id.trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let filename = file
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id)
+            .to_string();
+        let Some((media_type, mime_type)) =
+            classify_drive_media(&filename, file.mime_type.as_deref())
+        else {
+            continue;
+        };
+
+        let size_bytes = file.size.as_ref().and_then(parse_json_u64).unwrap_or(0);
+        let modified_epoch = parse_rfc3339_epoch(file.modified_time.as_deref())
+            .or_else(|| parse_rfc3339_epoch(file.created_time.as_deref()))
+            .unwrap_or(0);
+
+        let img_w = file
+            .image_media_metadata
+            .as_ref()
+            .and_then(|m| m.width.as_ref())
+            .and_then(parse_json_u32)
+            .filter(|&w| w > 0);
+        let img_h = file
+            .image_media_metadata
+            .as_ref()
+            .and_then(|m| m.height.as_ref())
+            .and_then(parse_json_u32)
+            .filter(|&h| h > 0);
+        let vid_w = file
+            .video_media_metadata
+            .as_ref()
+            .and_then(|m| m.width.as_ref())
+            .and_then(parse_json_u32)
+            .filter(|&w| w > 0);
+        let vid_h = file
+            .video_media_metadata
+            .as_ref()
+            .and_then(|m| m.height.as_ref())
+            .and_then(parse_json_u32)
+            .filter(|&h| h > 0);
+
+        let (width, height) = match media_type {
+            MediaType::Video => (vid_w.or(img_w), vid_h.or(img_h)),
+            MediaType::Photo => (img_w.or(vid_w), img_h.or(vid_h)),
+        };
+
+        let duration_ms = if media_type == MediaType::Video {
+            file.video_media_metadata
+                .as_ref()
+                .and_then(|m| m.duration_millis.as_ref())
+                .and_then(parse_json_u64)
+                .filter(|&d| d > 0)
+        } else {
+            None
+        };
+
+        items.push(DriveMediaItem {
+            id,
+            folder_id: clean_folder_id.to_string(),
+            filename,
+            media_type,
+            mime_type,
+            size_bytes,
+            modified_epoch,
+            duration_ms,
+            width,
+            height,
+            thumbnail_link: file
+                .thumbnail_link
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            web_view_link: file
+                .web_view_link
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        });
+    }
+
+    Ok(DriveMediaPage {
+        items,
+        next_page_token: list
+            .next_page_token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    })
 }
 
 pub async fn resolve_folder(
@@ -250,6 +505,10 @@ fn parse_json_u64(val: &serde_json::Value) -> Option<u64> {
         serde_json::Value::Number(n) => n.as_u64(),
         _ => None,
     }
+}
+
+fn parse_json_u32(val: &serde_json::Value) -> Option<u32> {
+    parse_json_u64(val).and_then(|v| u32::try_from(v).ok())
 }
 
 #[cfg(test)]
@@ -495,5 +754,143 @@ mod tests {
                 .expect("verify 404")
         );
         let _ = handle_404.await.unwrap();
+    }
+
+    #[test]
+    fn test_upgrade_drive_thumbnail_link_rewrites_size_suffix() {
+        assert_eq!(
+            upgrade_drive_thumbnail_link(
+                "https://lh3.googleusercontent.com/drive-storage/AKHj6Eabc123=s220",
+                480
+            ),
+            "https://lh3.googleusercontent.com/drive-storage/AKHj6Eabc123=s480"
+        );
+        assert_eq!(
+            upgrade_drive_thumbnail_link(
+                "https://lh3.googleusercontent.com/drive-storage/AKHj6Eabc123=s220?authuser=0&sz=1",
+                480
+            ),
+            "https://lh3.googleusercontent.com/drive-storage/AKHj6Eabc123=s480?authuser=0&sz=1"
+        );
+        assert_eq!(
+            upgrade_drive_thumbnail_link(
+                "https://lh3.googleusercontent.com/d/xyz789=w220-h165-no?authuser=0",
+                480
+            ),
+            "https://lh3.googleusercontent.com/d/xyz789=s480?authuser=0"
+        );
+        assert_eq!(
+            upgrade_drive_thumbnail_link(
+                "https://example.com/thumb/no-suffix?token=s123",
+                480
+            ),
+            "https://example.com/thumb/no-suffix?token=s123"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_folder_media_parses_photos_videos_and_pagination() {
+        let http = reqwest::Client::new();
+        let body = r#"{
+            "nextPageToken": "next-page-token-42",
+            "files": [
+                {
+                    "id": "photo-id-1",
+                    "name": "IMG_20261217.JPG",
+                    "mimeType": "image/jpeg",
+                    "size": "4194304",
+                    "modifiedTime": "2026-12-17T10:30:00Z",
+                    "thumbnailLink": "https://lh3.googleusercontent.com/abc=s220",
+                    "webViewLink": "https://drive.google.com/file/d/photo-id-1/view",
+                    "imageMediaMetadata": { "width": 4032, "height": 3024 }
+                },
+                {
+                    "id": "video-id-2",
+                    "name": "CLIP_4K.mov",
+                    "mimeType": "application/octet-stream",
+                    "size": "104857600",
+                    "createdTime": "2026-12-17T08:00:00+08:00",
+                    "thumbnailLink": "https://lh3.googleusercontent.com/vid=s220",
+                    "webViewLink": "https://drive.google.com/file/d/video-id-2/view",
+                    "videoMediaMetadata": { "width": 3840, "height": 2160, "durationMillis": "124500" }
+                },
+                {
+                    "id": "doc-id-3",
+                    "name": "README.txt",
+                    "mimeType": "text/plain",
+                    "size": "512",
+                    "modifiedTime": "2026-12-17T07:00:00Z"
+                }
+            ]
+        }"#;
+
+        let (base_url, handle) = spawn_single_response_server("200 OK", body).await;
+        let page = list_folder_media(
+            &http,
+            &base_url,
+            "tok-123",
+            "1FolderId_ABC",
+            Some("prev-tok-1"),
+        )
+        .await
+        .expect("list_folder_media");
+
+        let req = handle.await.unwrap();
+        let req_line = req.lines().next().unwrap_or("");
+        let path_part = req_line.split_whitespace().nth(1).unwrap_or("");
+        let parsed_url =
+            url::Url::parse(&format!("http://127.0.0.1{path_part}")).expect("parse request URL");
+        let params: std::collections::HashMap<String, String> = parsed_url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(params.get("pageSize").map(String::as_str), Some("100"));
+        assert_eq!(
+            params.get("orderBy").map(String::as_str),
+            Some("modifiedTime desc")
+        );
+        assert_eq!(
+            params.get("supportsAllDrives").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            params.get("includeItemsFromAllDrives").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            params.get("pageToken").map(String::as_str),
+            Some("prev-tok-1")
+        );
+        let q = params.get("q").expect("q param");
+        assert!(q.contains("'1FolderId_ABC' in parents"));
+        assert!(q.contains("name contains '.dng'"));
+        assert!(q.contains("name contains '.MOV'"));
+
+        assert_eq!(
+            page.next_page_token.as_deref(),
+            Some("next-page-token-42")
+        );
+        assert_eq!(page.items.len(), 2);
+
+        let photo = &page.items[0];
+        assert_eq!(photo.id, "photo-id-1");
+        assert_eq!(photo.folder_id, "1FolderId_ABC");
+        assert_eq!(photo.media_type, MediaType::Photo);
+        assert_eq!(photo.mime_type, "image/jpeg");
+        assert_eq!(photo.size_bytes, 4_194_304);
+        assert_eq!(photo.modified_epoch, 1_797_503_400);
+        assert_eq!(photo.width, Some(4032));
+        assert_eq!(photo.height, Some(3024));
+        assert_eq!(photo.duration_ms, None);
+
+        let video = &page.items[1];
+        assert_eq!(video.id, "video-id-2");
+        assert_eq!(video.media_type, MediaType::Video);
+        assert_eq!(video.mime_type, "video/quicktime");
+        assert_eq!(video.size_bytes, 104_857_600);
+        assert_eq!(video.modified_epoch, 1_797_465_600);
+        assert_eq!(video.width, Some(3840));
+        assert_eq!(video.height, Some(2160));
+        assert_eq!(video.duration_ms, Some(124_500));
     }
 }

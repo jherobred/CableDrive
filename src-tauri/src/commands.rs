@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -6,8 +8,9 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::drive::{client, oauth};
 use crate::models::{
-    AppSettings, AuthStatus, Destination, DeviceInfo, MediaItem, ResolvedFolder, ScanBatchEvent,
-    ScanProgressEvent, ToolStatus, TransferTask, UpdateDownloadProgress, UpdateInfo,
+    AppSettings, AuthStatus, Destination, DeviceInfo, DriveMediaItem, DriveMediaPage, MediaItem,
+    MediaType, ResolvedFolder, ScanBatchEvent, ScanProgressEvent, ToolStatus, TransferTask,
+    UpdateDownloadProgress, UpdateInfo,
 };
 use crate::storage;
 use crate::transfer::manager::available_disk_bytes;
@@ -83,6 +86,91 @@ pub async fn scan_device_media(
         .await
 }
 
+async fn with_drive_token<'a, T, F, Fut>(state: &'a AppState, op: F) -> Result<T, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<T, String>> + 'a,
+{
+    let config = oauth::load_client_config(&state.db)?.ok_or_else(|| {
+        "Google OAuth client is not configured. Complete Google Drive sign-in first.".to_string()
+    })?;
+
+    let token = oauth::ensure_valid_access_token(&state.http, &config, &state.tokens_path).await?;
+    match op(token).await {
+        Ok(val) => Ok(val),
+        Err(err) if err.contains("authentication expired") => {
+            let refreshed =
+                oauth::refresh_access_token(&state.http, &config, &state.tokens_path).await?;
+            op(refreshed).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn validate_and_format_preview_url(preview_path: PathBuf, label: &str) -> Result<String, String> {
+    let filename = preview_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{label} path has an invalid filename."))?;
+    let rel_path = format!("preview/{filename}");
+
+    if parse_thumb_protocol_path(&format!("/{rel_path}")).is_none() {
+        return Err(format!(
+            "{label} format is not supported in the viewer: {filename}"
+        ));
+    }
+
+    Ok(thumb_url(&rel_path))
+}
+
+fn drive_stream_extension(item: &DriveMediaItem) -> String {
+    let from_name = item
+        .filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&item.filename)
+        .rsplit_once('.')
+        .map(|(_, ext)| {
+            ext.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+
+    if matches!(
+        from_name.as_str(),
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "3gp" | "3g2" | "avi" | "ts" | "mts"
+    ) {
+        return from_name;
+    }
+
+    match item.mime_type.trim().to_ascii_lowercase().as_str() {
+        "video/quicktime" => "mov".to_string(),
+        "video/webm" => "webm".to_string(),
+        "video/x-matroska" => "mkv".to_string(),
+        "video/3gpp" | "video/3gpp2" => "3gp".to_string(),
+        "video/x-msvideo" => "avi".to_string(),
+        "video/mp2t" => "ts".to_string(),
+        _ => "mp4".to_string(),
+    }
+}
+
+#[tauri::command]
+pub async fn get_cached_thumbnails(
+    state: State<'_, AppState>,
+    items: Vec<MediaItem>,
+) -> Result<HashMap<String, String>, String> {
+    let engine = Arc::clone(&state.thumb_engine);
+    let cached = tokio::task::spawn_blocking(move || engine.get_cached_thumbnail_paths(&items))
+        .await
+        .map_err(|e| format!("Failed to check thumbnail cache: {e}"))?;
+    Ok(cached
+        .into_iter()
+        .map(|(id, filename)| (id, thumb_url(&filename)))
+        .collect())
+}
+
 #[tauri::command]
 pub async fn request_thumbnail(
     state: State<'_, AppState>,
@@ -106,19 +194,7 @@ pub async fn get_preview_file(
         .thumb_engine
         .pull_preview_media(&state.device_manager, &item)
         .await?;
-    let filename = preview_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "Generated preview path has an invalid filename.".to_string())?;
-    let rel_path = format!("preview/{filename}");
-
-    if parse_thumb_protocol_path(&format!("/{rel_path}")).is_none() {
-        return Err(format!(
-            "Preview format is not supported in the viewer: {filename}"
-        ));
-    }
-
-    Ok(thumb_url(&rel_path))
+    validate_and_format_preview_url(preview_path, "Preview")
 }
 
 #[tauri::command]
@@ -130,19 +206,111 @@ pub async fn transcode_preview_video(
         .thumb_engine
         .transcode_video_preview(&state.device_manager, &item)
         .await?;
-    let filename = preview_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "Transcoded preview path has an invalid filename.".to_string())?;
-    let rel_path = format!("preview/{filename}");
+    validate_and_format_preview_url(preview_path, "Transcoded preview")
+}
 
-    if parse_thumb_protocol_path(&format!("/{rel_path}")).is_none() {
-        return Err(format!(
-            "Transcoded preview format is not supported in the viewer: {filename}"
-        ));
+#[tauri::command]
+pub async fn list_drive_folder_media(
+    state: State<'_, AppState>,
+    folder_id: String,
+    page_token: Option<String>,
+) -> Result<DriveMediaPage, String> {
+    let state_ref = &*state;
+    let folder_id_ref = &folder_id;
+    let page_token_ref = &page_token;
+    with_drive_token(state_ref, |token| async move {
+        client::list_folder_media(
+            &state_ref.http,
+            client::GOOGLE_API_BASE,
+            &token,
+            folder_id_ref,
+            page_token_ref.as_deref(),
+        )
+        .await
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_cached_drive_thumbnails(
+    state: State<'_, AppState>,
+    items: Vec<DriveMediaItem>,
+) -> Result<HashMap<String, String>, String> {
+    let engine = Arc::clone(&state.thumb_engine);
+    let cached =
+        tokio::task::spawn_blocking(move || engine.get_cached_drive_thumbnail_paths(&items))
+            .await
+            .map_err(|e| format!("Failed to check Drive thumbnail cache: {e}"))?;
+    Ok(cached
+        .into_iter()
+        .map(|(id, filename)| (id, thumb_url(&filename)))
+        .collect())
+}
+
+#[tauri::command]
+pub async fn request_drive_thumbnail(
+    state: State<'_, AppState>,
+    item: DriveMediaItem,
+) -> Result<Option<String>, String> {
+    let state_ref = &*state;
+    let item_ref = &item;
+    let path = with_drive_token(state_ref, |token| async move {
+        state_ref
+            .thumb_engine
+            .get_or_fetch_drive_thumbnail(&state_ref.http, &token, item_ref)
+            .await
+    })
+    .await?;
+    Ok(path
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+        .map(|filename| thumb_url(&filename)))
+}
+
+#[tauri::command]
+pub async fn get_drive_preview_file(
+    state: State<'_, AppState>,
+    item: DriveMediaItem,
+) -> Result<String, String> {
+    if item.media_type == MediaType::Video {
+        let clean_id = item.id.trim();
+        let ext = drive_stream_extension(&item);
+        let rel_path = format!("drive-stream/{clean_id}.{ext}");
+        if parse_thumb_protocol_path(&format!("/{rel_path}")).is_none() {
+            return Err(format!(
+                "Drive video preview path is not supported in the viewer: {}",
+                item.filename
+            ));
+        }
+        return Ok(thumb_url(&rel_path));
     }
 
-    Ok(thumb_url(&rel_path))
+    let state_ref = &*state;
+    let item_ref = &item;
+    let preview_path = with_drive_token(state_ref, |token| async move {
+        state_ref
+            .thumb_engine
+            .fetch_drive_preview_photo(&state_ref.http, &token, item_ref)
+            .await
+    })
+    .await?;
+    validate_and_format_preview_url(preview_path, "Drive preview")
+}
+
+#[tauri::command]
+pub async fn transcode_drive_preview_video(
+    state: State<'_, AppState>,
+    item: DriveMediaItem,
+) -> Result<String, String> {
+    let state_ref = &*state;
+    let item_ref = &item;
+    let preview_path = with_drive_token(state_ref, |token| async move {
+        state_ref
+            .thumb_engine
+            .transcode_drive_video_preview(&state_ref.http, &token, item_ref)
+            .await
+    })
+    .await?;
+    validate_and_format_preview_url(preview_path, "Transcoded Drive preview")
 }
 
 #[tauri::command]
@@ -211,20 +379,12 @@ pub async fn resolve_drive_folder(
     state: State<'_, AppState>,
     url: String,
 ) -> Result<ResolvedFolder, String> {
-    let config = oauth::load_client_config(&state.db)?.ok_or_else(|| {
-        "Google OAuth client is not configured. Complete Google Drive sign-in first.".to_string()
-    })?;
-
-    let token = oauth::ensure_valid_access_token(&state.http, &config, &state.tokens_path).await?;
-    match client::resolve_folder(&state.http, client::GOOGLE_API_BASE, &token, &url).await {
-        Ok(folder) => Ok(folder),
-        Err(err) if err.contains("authentication expired") => {
-            let refreshed =
-                oauth::refresh_access_token(&state.http, &config, &state.tokens_path).await?;
-            client::resolve_folder(&state.http, client::GOOGLE_API_BASE, &refreshed, &url).await
-        }
-        Err(err) => Err(err),
-    }
+    let state_ref = &*state;
+    let url_ref = &url;
+    with_drive_token(state_ref, |token| async move {
+        client::resolve_folder(&state_ref.http, client::GOOGLE_API_BASE, &token, url_ref).await
+    })
+    .await
 }
 
 #[tauri::command]
