@@ -6,8 +6,14 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { getPreviewFile, transcodePreviewVideo } from "../api/tauri";
-import type { MediaItem } from "../types/cabledrive";
+import {
+  getDrivePreviewFile,
+  getPreviewFile,
+  openExternalUrl,
+  transcodeDrivePreviewVideo,
+  transcodePreviewVideo,
+} from "../api/tauri";
+import type { DriveMediaItem, MediaItem } from "../types/cabledrive";
 import {
   formatBytes,
   formatDateTime,
@@ -20,6 +26,7 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   CloseIcon,
+  ExternalLinkIcon,
   InfoIcon,
   PhotoIcon,
   RotateRightIcon,
@@ -28,14 +35,25 @@ import {
   ZoomOutIcon,
 } from "./Icons";
 
-export interface QuickPreviewModalProps {
-  item: MediaItem | null;
-  items?: MediaItem[];
+export type PreviewableMediaItem = MediaItem | DriveMediaItem;
+
+function isDriveMediaItem(
+  item: PreviewableMediaItem
+): item is DriveMediaItem {
+  return "folderId" in item;
+}
+
+export interface QuickPreviewModalProps<
+  T extends PreviewableMediaItem = MediaItem,
+> {
+  item: T | null;
+  items?: T[];
   thumbnailUrl?: string | null;
-  selected: boolean;
-  onToggleSelect: (id: string) => void;
-  onSelectItem?: (item: MediaItem) => void;
-  onRefreshThumbnail?: (item: MediaItem) => void;
+  selected?: boolean;
+  destinationName?: string | null;
+  onToggleSelect?: (id: string) => void;
+  onSelectItem?: (item: T) => void;
+  onRefreshThumbnail?: (item: T) => void;
   onClose: () => void;
 }
 
@@ -59,16 +77,19 @@ function isEditableElement(target: EventTarget | null): boolean {
   );
 }
 
-export function QuickPreviewModal({
+export function QuickPreviewModal<
+  T extends PreviewableMediaItem = MediaItem,
+>({
   item,
   items,
   thumbnailUrl,
-  selected,
+  selected = false,
+  destinationName = null,
   onToggleSelect,
   onSelectItem,
   onRefreshThumbnail,
   onClose,
-}: QuickPreviewModalProps) {
+}: QuickPreviewModalProps<T>) {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [transcodedUrl, setTranscodedUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -272,8 +293,11 @@ export function QuickPreviewModal({
     }
   }, [isOpen, activeItemId]);
 
-  const itemDeviceSerial = item?.deviceSerial ?? null;
-  const itemDevicePath = item?.devicePath ?? null;
+  const itemSourceKey = item
+    ? isDriveMediaItem(item)
+      ? `drive:${item.folderId}:${item.id}`
+      : `phone:${item.deviceSerial}:${item.devicePath}`
+    : null;
   const itemModifiedEpoch = item?.modifiedEpoch ?? null;
   const itemSizeBytes = item?.sizeBytes ?? null;
   const itemMediaType = item?.mediaType ?? null;
@@ -306,7 +330,11 @@ export function QuickPreviewModal({
     setTranscodeError(null);
     resetTransform();
 
-    void getPreviewFile(targetItem)
+    const fetchPreview = isDriveMediaItem(targetItem)
+      ? getDrivePreviewFile(targetItem)
+      : getPreviewFile(targetItem);
+
+    void fetchPreview
       .then((url) => {
         if (cancelled) {
           return;
@@ -332,8 +360,7 @@ export function QuickPreviewModal({
     };
   }, [
     activeItemId,
-    itemDeviceSerial,
-    itemDevicePath,
+    itemSourceKey,
     itemModifiedEpoch,
     itemSizeBytes,
     itemMediaType,
@@ -430,7 +457,9 @@ export function QuickPreviewModal({
     setTranscoding(true);
     setTranscodeError(null);
     try {
-      const convertedUrl = await transcodePreviewVideo(item);
+      const convertedUrl = isDriveMediaItem(item)
+        ? await transcodeDrivePreviewVideo(item)
+        : await transcodePreviewVideo(item);
       if (activeItemIdRef.current !== targetId) {
         return;
       }
@@ -452,6 +481,10 @@ export function QuickPreviewModal({
     return null;
   }
 
+  const driveItem: DriveMediaItem | null = isDriveMediaItem(item) ? item : null;
+  const phoneItem: MediaItem | null = isDriveMediaItem(item)
+    ? null
+    : (item as MediaItem);
   const isVideo = item.mediaType === "video";
   const displayWidth =
     naturalDims && naturalDims.itemId === item.id && naturalDims.width > 0
@@ -511,7 +544,11 @@ export function QuickPreviewModal({
                 <span className="tabular-nums">{durationLabel}</span>
               )}
               <span>{formatDateTime(item.modifiedEpoch)}</span>
-              <span>{item.album || "Other"}</span>
+              <span>
+                {phoneItem
+                  ? phoneItem.album || "Other"
+                  : destinationName || "Google Drive"}
+              </span>
             </div>
           </div>
         </div>
@@ -560,21 +597,34 @@ export function QuickPreviewModal({
             </div>
           )}
 
-          <button
-            type="button"
-            aria-pressed={selected}
-            onClick={() => onToggleSelect(item.id)}
-            className={`inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors ${
-              selected
-                ? "border border-[#3B82F6] bg-[#1C2028] text-[#F3F5F8]"
-                : "border border-[#3B82F6] bg-[#2563EB] text-[#F3F5F8] hover:bg-[#1D4ED8]"
-            }`}
-          >
-            {selected && <CheckIcon className="h-3.5 w-3.5 text-[#3B82F6]" />}
-            <span>
-              {selected ? "Selected for Upload" : "Select for Upload"}
-            </span>
-          </button>
+          {phoneItem && onToggleSelect && (
+            <button
+              type="button"
+              aria-pressed={selected}
+              onClick={() => onToggleSelect(item.id)}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors ${
+                selected
+                  ? "border border-[#3B82F6] bg-[#1C2028] text-[#F3F5F8]"
+                  : "border border-[#3B82F6] bg-[#2563EB] text-[#F3F5F8] hover:bg-[#1D4ED8]"
+              }`}
+            >
+              {selected && <CheckIcon className="h-3.5 w-3.5 text-[#3B82F6]" />}
+              <span>
+                {selected ? "Selected for Upload" : "Select for Upload"}
+              </span>
+            </button>
+          )}
+
+          {driveItem?.webViewLink && (
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(driveItem.webViewLink!)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#262B36] bg-[#1C2028] px-3 text-xs font-medium text-[#F3F5F8] transition-colors hover:border-[#3B82F6]"
+            >
+              <span>Open in Drive</span>
+              <ExternalLinkIcon className="h-3.5 w-3.5 text-[#9AA3B2]" />
+            </button>
+          )}
 
           <button
             type="button"
@@ -736,9 +786,13 @@ export function QuickPreviewModal({
               onClick={(e) => e.stopPropagation()}
               className="absolute bottom-4 left-4 rounded border border-[#262B36] bg-[#14171D] px-3 py-1.5 text-xs text-[#F3F5F8]"
             >
-              {isVideo
-                ? "Loading video from phone..."
-                : "Loading full photo..."}
+              {driveItem
+                ? isVideo
+                  ? "Loading video from Google Drive..."
+                  : "Loading photo from Google Drive..."
+                : isVideo
+                  ? "Loading video from phone..."
+                  : "Loading full photo..."}
             </div>
           )}
 
@@ -776,12 +830,23 @@ export function QuickPreviewModal({
                 </dd>
               </div>
 
-              <div>
-                <dt className="text-[#9AA3B2]">Album</dt>
-                <dd className="mt-0.5 font-medium text-[#F3F5F8]">
-                  {item.album || "Other"}
-                </dd>
-              </div>
+              {phoneItem ? (
+                <div>
+                  <dt className="text-[#9AA3B2]">Album</dt>
+                  <dd className="mt-0.5 font-medium text-[#F3F5F8]">
+                    {phoneItem.album || "Other"}
+                  </dd>
+                </div>
+              ) : (
+                <div>
+                  <dt className="text-[#9AA3B2]">Source</dt>
+                  <dd className="mt-0.5 font-medium text-[#F3F5F8]">
+                    {destinationName
+                      ? `Google Drive (${destinationName})`
+                      : "Google Drive"}
+                  </dd>
+                </div>
+              )}
 
               <div>
                 <dt className="text-[#9AA3B2]">File size</dt>
@@ -809,18 +874,29 @@ export function QuickPreviewModal({
               )}
 
               <div>
-                <dt className="text-[#9AA3B2]">Captured</dt>
+                <dt className="text-[#9AA3B2]">
+                  {phoneItem ? "Captured" : "Modified"}
+                </dt>
                 <dd className="mt-0.5 font-medium text-[#F3F5F8]">
                   {formatDateTime(item.modifiedEpoch)}
                 </dd>
               </div>
 
-              <div>
-                <dt className="text-[#9AA3B2]">Phone path</dt>
-                <dd className="mt-0.5 break-all text-[11px] text-[#9AA3B2]">
-                  {item.devicePath}
-                </dd>
-              </div>
+              {phoneItem ? (
+                <div>
+                  <dt className="text-[#9AA3B2]">Phone path</dt>
+                  <dd className="mt-0.5 break-all text-[11px] text-[#9AA3B2]">
+                    {phoneItem.devicePath}
+                  </dd>
+                </div>
+              ) : (
+                <div>
+                  <dt className="text-[#9AA3B2]">Drive File ID</dt>
+                  <dd className="mt-0.5 break-all text-[11px] text-[#9AA3B2]">
+                    {item.id}
+                  </dd>
+                </div>
+              )}
             </dl>
           </aside>
         )}

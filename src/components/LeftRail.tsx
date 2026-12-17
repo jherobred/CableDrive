@@ -9,6 +9,7 @@ import { openExternalUrl } from "../api/tauri";
 import type {
   AuthStatus,
   Destination,
+  DriveMediaItem,
   MediaItem,
   ResolvedFolder,
   UpdateDownloadProgress,
@@ -19,17 +20,22 @@ import {
   AlertIcon,
   CloseIcon,
   DriveFolderIcon,
+  ExpandIcon,
   ExternalLinkIcon,
   PhotoIcon,
   PinIcon,
   TrashIcon,
   UpdateIcon,
+  UsbIcon,
   VideoIcon,
 } from "./Icons";
 
 export interface LeftRailProps {
+  activeView?: "phone" | "drive";
   mediaItems: MediaItem[];
+  driveMediaItems?: DriveMediaItem[];
   mediaFilter: MediaFilter;
+  driveMediaFilter?: MediaFilter;
   activeAlbum: string | null;
   destinations: Destination[];
   activeDestinationId: string | null;
@@ -38,8 +44,10 @@ export interface LeftRailProps {
   updating?: boolean;
   updateProgress?: UpdateDownloadProgress | null;
   updateError?: string | null;
+  onChangeView?: (view: "phone" | "drive") => void;
   onUpdateNow?: () => void | Promise<void>;
   onMediaFilterChange: (filter: MediaFilter) => void;
+  onDriveMediaFilterChange?: (filter: MediaFilter) => void;
   onAlbumChange: (album: string | null) => void;
   onResolveFolder: (url: string) => Promise<ResolvedFolder>;
   onSaveDestination: (input: {
@@ -50,6 +58,7 @@ export interface LeftRailProps {
     isSharedDrive: boolean;
   }) => Promise<Destination>;
   onSelectDestination: (id: string) => void;
+  onOpenDestinationInDriveView?: (id: string) => void;
   onTogglePinDestination: (id: string, pinned: boolean) => Promise<void>;
   onDeleteDestination: (id: string) => Promise<void>;
   onOpenOAuth: () => void;
@@ -66,8 +75,11 @@ function looksLikeDriveUrl(value: string): boolean {
 }
 
 export function LeftRail({
+  activeView = "phone",
   mediaItems,
+  driveMediaItems = [],
   mediaFilter,
+  driveMediaFilter = "all",
   activeAlbum,
   destinations,
   activeDestinationId,
@@ -76,12 +88,15 @@ export function LeftRail({
   updating = false,
   updateProgress = null,
   updateError = null,
+  onChangeView,
   onUpdateNow,
   onMediaFilterChange,
+  onDriveMediaFilterChange,
   onAlbumChange,
   onResolveFolder,
   onSaveDestination,
   onSelectDestination,
+  onOpenDestinationInDriveView,
   onTogglePinDestination,
   onDeleteDestination,
   onOpenOAuth,
@@ -130,6 +145,23 @@ export function LeftRail({
       albums,
     };
   }, [mediaItems]);
+
+  const driveCounts = useMemo(() => {
+    let videos = 0;
+    let photos = 0;
+    for (const item of driveMediaItems) {
+      if (item.mediaType === "video") {
+        videos += 1;
+      } else {
+        photos += 1;
+      }
+    }
+    return {
+      all: driveMediaItems.length,
+      videos,
+      photos,
+    };
+  }, [driveMediaItems]);
 
   async function validateFolderUrl(rawUrl: string) {
     const trimmed = rawUrl.trim();
@@ -258,6 +290,111 @@ export function LeftRail({
       }}
     >
       <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-3.5">
+        {/* Workspace View Switcher: Phone vs Google Drive */}
+        {onChangeView && (
+          <div
+            role="tablist"
+            aria-label="Library source"
+            className="grid grid-cols-2 gap-1 rounded-md border border-[#262B36] bg-[#0D0F12] p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === "phone"}
+              onClick={() => onChangeView("phone")}
+              className={`flex items-center justify-center gap-1.5 rounded px-2 py-1.5 text-xs font-medium transition-colors ${
+                activeView === "phone"
+                  ? "bg-[#2563EB] text-[#F3F5F8]"
+                  : "text-[#9AA3B2] hover:bg-[#1C2028] hover:text-[#F3F5F8]"
+              }`}
+            >
+              <UsbIcon className="h-3.5 w-3.5 shrink-0" />
+              <span>Phone</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === "drive"}
+              onClick={() => onChangeView("drive")}
+              className={`flex items-center justify-center gap-1.5 rounded px-2 py-1.5 text-xs font-medium transition-colors ${
+                activeView === "drive"
+                  ? "bg-[#2563EB] text-[#F3F5F8]"
+                  : "text-[#9AA3B2] hover:bg-[#1C2028] hover:text-[#F3F5F8]"
+              }`}
+            >
+              <DriveFolderIcon className="h-3.5 w-3.5 shrink-0" />
+              <span>Google Drive</span>
+            </button>
+          </div>
+        )}
+
+        {/* Active Library Filters */}
+        {activeView === "drive" ? (
+          <section aria-labelledby="rail-drive-media-heading">
+            <h2
+              id="rail-drive-media-heading"
+              className="mb-2 px-1.5 text-xs font-semibold text-[#9AA3B2]"
+            >
+              Drive Media
+            </h2>
+            <div className="flex flex-col gap-1">
+              <button
+                type="button"
+                aria-pressed={driveMediaFilter === "all"}
+                onClick={() => onDriveMediaFilterChange?.("all")}
+                className={`flex items-center justify-between rounded-md border px-2.5 py-2 text-left text-xs font-medium transition-colors ${
+                  driveMediaFilter === "all"
+                    ? "border-[#3B82F6] bg-[#1C2028] text-[#F3F5F8]"
+                    : "border-transparent text-[#9AA3B2] hover:bg-[#1C2028] hover:text-[#F3F5F8]"
+                }`}
+              >
+                <span>All Drive Media</span>
+                <span className="tabular-nums text-[11px] text-[#9AA3B2]">
+                  {driveCounts.all}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={driveMediaFilter === "video"}
+                onClick={() => onDriveMediaFilterChange?.("video")}
+                className={`flex items-center justify-between rounded-md border px-2.5 py-2 text-left text-xs font-medium transition-colors ${
+                  driveMediaFilter === "video"
+                    ? "border-[#3B82F6] bg-[#1C2028] text-[#F3F5F8]"
+                    : "border-transparent text-[#9AA3B2] hover:bg-[#1C2028] hover:text-[#F3F5F8]"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <VideoIcon className="h-3.5 w-3.5 shrink-0" />
+                  <span>Videos</span>
+                </span>
+                <span className="tabular-nums text-[11px] text-[#9AA3B2]">
+                  {driveCounts.videos}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={driveMediaFilter === "photo"}
+                onClick={() => onDriveMediaFilterChange?.("photo")}
+                className={`flex items-center justify-between rounded-md border px-2.5 py-2 text-left text-xs font-medium transition-colors ${
+                  driveMediaFilter === "photo"
+                    ? "border-[#3B82F6] bg-[#1C2028] text-[#F3F5F8]"
+                    : "border-transparent text-[#9AA3B2] hover:bg-[#1C2028] hover:text-[#F3F5F8]"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <PhotoIcon className="h-3.5 w-3.5 shrink-0" />
+                  <span>Photos</span>
+                </span>
+                <span className="tabular-nums text-[11px] text-[#9AA3B2]">
+                  {driveCounts.photos}
+                </span>
+              </button>
+            </div>
+          </section>
+        ) : (
+          <>
         {/* Phone Media */}
         <section aria-labelledby="rail-phone-media-heading">
           <h2
@@ -380,6 +517,8 @@ export function LeftRail({
             </div>
           )}
         </section>
+          </>
+        )}
 
         {/* Drive Targets */}
         <section
@@ -533,6 +672,18 @@ export function LeftRail({
                     </button>
 
                     <div className="flex shrink-0 items-center gap-0.5">
+                      {onOpenDestinationInDriveView && activeView === "phone" && (
+                        <button
+                          type="button"
+                          aria-label={`Browse ${displayName} in app`}
+                          title="Browse folder in app"
+                          onClick={() => onOpenDestinationInDriveView(dest.id)}
+                          className="rounded p-1 text-[#9AA3B2] transition-colors hover:bg-[#14171D] hover:text-[#3B82F6]"
+                        >
+                          <ExpandIcon className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         aria-label={

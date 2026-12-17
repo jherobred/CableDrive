@@ -490,4 +490,94 @@ describe("Transfer workflow components", () => {
     expect(screen.getByText("Stopped_Clip.mov")).toBeInTheDocument();
     expect(screen.queryByText("Keep_Uploading.mp4")).not.toBeInTheDocument();
   });
+
+  it("requires confirmation in ActionDock when Remove from phone after upload is enabled", async () => {
+    const user = userEvent.setup();
+    const onStartUpload = vi.fn();
+
+    function MoveDockHost() {
+      const [deleteAfterUpload, setDeleteAfterUpload] = useState(false);
+      return (
+        <ActionDock
+          selectedCount={2}
+          selectedBytes={1_200_000_000}
+          destinations={[makeDestination()]}
+          activeDestinationId="dest-1"
+          skipDuplicates={true}
+          deleteAfterUpload={deleteAfterUpload}
+          authStatus={signedInAuth}
+          transfers={[]}
+          queueOpen={false}
+          onClearSelection={vi.fn()}
+          onSelectDestination={vi.fn()}
+          onToggleSkipDuplicates={vi.fn()}
+          onToggleDeleteAfterUpload={setDeleteAfterUpload}
+          onToggleQueue={vi.fn()}
+          onStartUpload={onStartUpload}
+          onRequireAuth={vi.fn()}
+        />
+      );
+    }
+
+    render(<MoveDockHost />);
+
+    const moveCheckbox = screen.getByLabelText(
+      /Remove from phone after upload/i
+    );
+    expect(moveCheckbox).not.toBeChecked();
+    await user.click(moveCheckbox);
+    expect(moveCheckbox).toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: /Upload & Remove/i }));
+    expect(onStartUpload).not.toHaveBeenCalled();
+    expect(
+      screen.getByText(/Remove files from phone after upload\?/i)
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^Cancel$/i }));
+    expect(onStartUpload).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: /Upload & Remove/i }));
+    const confirmButtons = screen.getAllByRole("button", {
+      name: /Upload & Remove/i,
+    });
+    await user.click(confirmButtons[confirmButtons.length - 1]);
+    expect(onStartUpload).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows Move badge and non-fatal post-upload delete warnings in TransferQueueDrawer", () => {
+    const moveTask = makeTask({
+      id: "task-move-1",
+      filename: "Moved_Clip.mp4",
+      state: "completed",
+      bytesUploaded: 1_000_000,
+      totalBytes: 1_000_000,
+      deleteAfterUpload: true,
+      driveFileId: "drive-file-101",
+      errorMessage:
+        "Uploaded and verified in Google Drive, but could not remove from phone: device unplugged.",
+    });
+
+    render(
+      <TransferQueueDrawer
+        open={true}
+        transfers={[moveTask]}
+        transferSpeeds={{}}
+        activeDestination={makeDestination()}
+        onClose={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onCancel={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+        onClearFinished={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("Move")).toBeInTheDocument();
+    expect(
+      screen.getByText(/could not remove from phone: device unplugged/i)
+    ).toBeInTheDocument();
+  });
 });

@@ -461,6 +461,14 @@ export function TransferQueueDrawer({
                         >
                           {STAGE_LABELS[task.state]}
                         </span>
+                        {task.deleteAfterUpload && (
+                          <span
+                            title="Removes file from phone after Google Drive verifies upload"
+                            className="rounded border border-[var(--status-warn)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]"
+                          >
+                            Move
+                          </span>
+                        )}
                       </div>
 
                       <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-secondary)]">
@@ -566,6 +574,15 @@ export function TransferQueueDrawer({
                     <p
                       role="alert"
                       className="mt-1.5 text-xs text-[var(--status-error)]"
+                    >
+                      {task.errorMessage}
+                    </p>
+                  )}
+
+                  {task.state === "completed" && task.errorMessage && (
+                    <p
+                      role="status"
+                      className="mt-1.5 text-xs text-[var(--status-warn)]"
                     >
                       {task.errorMessage}
                     </p>

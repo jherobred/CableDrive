@@ -1,9 +1,9 @@
-import type { MediaItem } from "../types/cabledrive";
+import type { MediaItem, MediaType } from "../types/cabledrive";
 
-export interface MediaDateGroup {
+export interface MediaDateGroup<T = MediaItem> {
   dateKey: string;
   label: string;
-  items: MediaItem[];
+  items: T[];
 }
 
 export type MediaFilter = "all" | "video" | "photo";
@@ -163,8 +163,10 @@ export function formatRelativeDate(epochSeconds: number | null | undefined): str
   return formatDateHeading(epochSeconds);
 }
 
-export function groupMediaByDate(items: MediaItem[]): MediaDateGroup[] {
-  const groups = new Map<string, MediaDateGroup>();
+export function groupMediaByDate<T extends { modifiedEpoch: number }>(
+  items: T[]
+): MediaDateGroup<T>[] {
+  const groups = new Map<string, MediaDateGroup<T>>();
 
   for (const item of items) {
     const dateKey = getMediaDateKey(item.modifiedEpoch);
@@ -183,15 +185,23 @@ export function groupMediaByDate(items: MediaItem[]): MediaDateGroup[] {
   return Array.from(groups.values());
 }
 
-export function filterAndSortMedia(
-  items: MediaItem[],
+export function filterAndSortMedia<
+  T extends {
+    filename: string;
+    mediaType: MediaType;
+    sizeBytes: number;
+    modifiedEpoch: number;
+    album?: string;
+  },
+>(
+  items: T[],
   options: {
     activeAlbum: string | null;
     mediaFilter: MediaFilter;
     searchQuery: string;
     sortBy: MediaSortBy;
   }
-): MediaItem[] {
+): T[] {
   const normalizedQuery = options.searchQuery.trim().toLowerCase();
 
   const filtered = items.filter((item) => {
@@ -284,9 +294,11 @@ export function getFileExtension(filename: string, fallbackPath?: string): strin
 }
 
 /** Returns an uppercase badge label for RAW and special photo formats, or null for standard photos/videos. */
-export function getSpecialPhotoFormatBadge(
-  item: Pick<MediaItem, "mediaType" | "filename" | "devicePath">
-): string | null {
+export function getSpecialPhotoFormatBadge(item: {
+  mediaType: MediaType;
+  filename: string;
+  devicePath?: string;
+}): string | null {
   if (item.mediaType !== "photo") {
     return null;
   }
@@ -298,9 +310,11 @@ export function getSpecialPhotoFormatBadge(
 }
 
 /** Returns a concise uppercase format label for the metadata inspector. */
-export function getMediaFormatLabel(
-  item: Pick<MediaItem, "filename" | "devicePath" | "mimeType">
-): string {
+export function getMediaFormatLabel(item: {
+  filename: string;
+  devicePath?: string;
+  mimeType: string;
+}): string {
   const ext = getFileExtension(item.filename, item.devicePath);
   if (ext) {
     return ext.toUpperCase();

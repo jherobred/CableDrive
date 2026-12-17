@@ -1,5 +1,6 @@
 import { useCallback, useEffect } from "react";
 import { ActionDock } from "./components/ActionDock";
+import { DriveGallery } from "./components/DriveGallery";
 import { AlertIcon, CloseIcon } from "./components/Icons";
 import { LeftRail } from "./components/LeftRail";
 import { MediaGallery } from "./components/MediaGallery";
@@ -26,7 +27,9 @@ function isEditableElement(target: EventTarget | null): boolean {
 function StudioShell() {
   const store = useAppStore();
   const {
+    activeView,
     setPreviewItem,
+    setDrivePreviewItem,
     toggleSelectItem,
     setOAuthOpen,
     setSettingsOpen,
@@ -35,6 +38,7 @@ function StudioShell() {
     clearSelection,
     modals,
     previewItem,
+    drivePreviewItem,
     filteredMediaItems,
     selectedIds,
   } = store;
@@ -48,6 +52,10 @@ function StudioShell() {
   const handleClosePreview = useCallback(() => {
     setPreviewItem(null);
   }, [setPreviewItem]);
+
+  const handleCloseDrivePreview = useCallback(() => {
+    setDrivePreviewItem(null);
+  }, [setDrivePreviewItem]);
 
   const handleTogglePreviewSelect = useCallback(
     (id: string) => {
@@ -85,13 +93,18 @@ function StudioShell() {
       const anyModalOpen =
         modals.oauthOpen ||
         modals.settingsOpen ||
-        previewItem !== null;
+        previewItem !== null ||
+        drivePreviewItem !== null;
       if (anyModalOpen) {
         return;
       }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
-        if (isEditableElement(e.target) || filteredMediaItems.length === 0) {
+        if (
+          activeView !== "phone" ||
+          isEditableElement(e.target) ||
+          filteredMediaItems.length === 0
+        ) {
           return;
         }
         e.preventDefault();
@@ -118,7 +131,9 @@ function StudioShell() {
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
   }, [
+    activeView,
     clearSelection,
+    drivePreviewItem,
     filteredMediaItems.length,
     modals.oauthOpen,
     modals.queueOpen,
@@ -150,8 +165,11 @@ function StudioShell() {
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <LeftRail
+          activeView={store.activeView}
           mediaItems={store.mediaItems}
+          driveMediaItems={store.driveMediaItems}
           mediaFilter={store.mediaFilter}
+          driveMediaFilter={store.driveMediaFilter}
           activeAlbum={store.activeAlbum}
           destinations={store.destinations}
           activeDestinationId={store.activeDestinationId}
@@ -160,12 +178,15 @@ function StudioShell() {
           updating={store.updatingUpdate}
           updateProgress={store.updateProgress}
           updateError={store.updateError}
+          onChangeView={store.setActiveView}
           onUpdateNow={store.installUpdateAction}
           onMediaFilterChange={store.setMediaFilter}
+          onDriveMediaFilterChange={store.setDriveMediaFilter}
           onAlbumChange={store.setActiveAlbum}
           onResolveFolder={store.resolveFolderAction}
           onSaveDestination={store.saveDestinationAction}
           onSelectDestination={store.setActiveDestinationId}
+          onOpenDestinationInDriveView={store.openDriveDestinationAction}
           onTogglePinDestination={store.togglePinDestinationAction}
           onDeleteDestination={store.deleteDestinationAction}
           onOpenOAuth={handleOpenOAuth}
@@ -232,33 +253,60 @@ function StudioShell() {
             </div>
           )}
 
-          <MediaGallery
-            device={store.activeDevice}
-            items={store.mediaItems}
-            scanning={store.scanning}
-            scanProgress={store.scanProgress}
-            scanError={store.scanError}
-            selectedIds={store.selectedIds}
-            activeAlbum={store.activeAlbum}
-            mediaFilter={store.mediaFilter}
-            searchQuery={store.searchQuery}
-            sortBy={store.sortBy}
-            groupByDate={store.groupByDate}
-            thumbnailUrls={store.thumbnailUrls}
-            onMediaFilterChange={store.setMediaFilter}
-            onSearchQueryChange={store.setSearchQuery}
-            onSortByChange={store.setSortBy}
-            onToggleGroupByDate={store.setGroupByDate}
-            onToggleSelectItem={store.toggleSelectItem}
-            onToggleSelectDay={store.toggleSelectDay}
-            onSelectAll={store.selectAllVisible}
-            onClearSelection={store.clearSelection}
-            onResetFilters={store.resetFilters}
-            onRefreshDevice={() => void store.refreshDevicesAction()}
-            onRescanDevice={() => void store.rescanActiveDevice()}
-            onRequestThumbnail={store.requestThumbnailForItem}
-            onOpenPreview={store.setPreviewItem}
-          />
+          {store.activeView === "drive" ? (
+            <DriveGallery
+              authStatus={store.authStatus}
+              destination={store.activeDestination}
+              items={store.driveMediaItems}
+              loading={store.driveLoading}
+              loadingMore={store.driveLoadingMore}
+              hasMore={store.driveNextPageToken !== null}
+              error={store.driveError}
+              mediaFilter={store.driveMediaFilter}
+              searchQuery={store.driveSearchQuery}
+              sortBy={store.driveSortBy}
+              groupByDate={store.groupByDate}
+              thumbnailUrls={store.driveThumbnailUrls}
+              onMediaFilterChange={store.setDriveMediaFilter}
+              onSearchQueryChange={store.setDriveSearchQuery}
+              onSortByChange={store.setDriveSortBy}
+              onToggleGroupByDate={store.setGroupByDate}
+              onResetFilters={store.resetDriveFilters}
+              onRefresh={() => void store.refreshDriveFolderAction()}
+              onLoadMore={() => void store.loadMoreDriveMediaAction()}
+              onRequestThumbnail={store.requestDriveThumbnailForItem}
+              onOpenPreview={store.setDrivePreviewItem}
+              onOpenOAuth={handleOpenOAuth}
+            />
+          ) : (
+            <MediaGallery
+              device={store.activeDevice}
+              items={store.mediaItems}
+              scanning={store.scanning}
+              scanProgress={store.scanProgress}
+              scanError={store.scanError}
+              selectedIds={store.selectedIds}
+              activeAlbum={store.activeAlbum}
+              mediaFilter={store.mediaFilter}
+              searchQuery={store.searchQuery}
+              sortBy={store.sortBy}
+              groupByDate={store.groupByDate}
+              thumbnailUrls={store.thumbnailUrls}
+              onMediaFilterChange={store.setMediaFilter}
+              onSearchQueryChange={store.setSearchQuery}
+              onSortByChange={store.setSortBy}
+              onToggleGroupByDate={store.setGroupByDate}
+              onToggleSelectItem={store.toggleSelectItem}
+              onToggleSelectDay={store.toggleSelectDay}
+              onSelectAll={store.selectAllVisible}
+              onClearSelection={store.clearSelection}
+              onResetFilters={store.resetFilters}
+              onRefreshDevice={() => void store.refreshDevicesAction()}
+              onRescanDevice={() => void store.rescanActiveDevice()}
+              onRequestThumbnail={store.requestThumbnailForItem}
+              onOpenPreview={store.setPreviewItem}
+            />
+          )}
         </main>
       </div>
 
@@ -283,6 +331,8 @@ function StudioShell() {
         destinations={store.destinations}
         activeDestinationId={store.activeDestinationId}
         skipDuplicates={store.settings.skipDuplicates}
+        deleteAfterUpload={store.deleteAfterUpload}
+        activeView={store.activeView}
         authStatus={store.authStatus}
         transfers={store.transfers}
         queueOpen={modals.queueOpen}
@@ -292,6 +342,7 @@ function StudioShell() {
         onToggleSkipDuplicates={(skip) =>
           void store.toggleSkipDuplicatesAction(skip)
         }
+        onToggleDeleteAfterUpload={store.setDeleteAfterUpload}
         onToggleQueue={handleToggleQueue}
         onStartUpload={store.startUploadAction}
         onRequireAuth={handleOpenOAuth}
@@ -310,6 +361,24 @@ function StudioShell() {
         onSelectItem={setPreviewItem}
         onRefreshThumbnail={store.refreshThumbnail}
         onClose={handleClosePreview}
+      />
+
+      <QuickPreviewModal
+        item={drivePreviewItem}
+        items={store.filteredDriveMediaItems}
+        thumbnailUrl={
+          drivePreviewItem
+            ? store.driveThumbnailUrls[drivePreviewItem.id]
+            : null
+        }
+        destinationName={
+          store.activeDestination
+            ? store.activeDestination.customLabel ||
+              store.activeDestination.driveName
+            : null
+        }
+        onSelectItem={setDrivePreviewItem}
+        onClose={handleCloseDrivePreview}
       />
 
       <OAuthSetupModal

@@ -21,6 +21,7 @@ import {
   deleteDestination,
   enqueueTransfers,
   getAuthStatus,
+  getCachedDriveThumbnails,
   getCachedThumbnails,
   getDevices,
   getSettings,
@@ -29,6 +30,7 @@ import {
   importOauthClientJson,
   isTauriRuntime,
   listDestinations,
+  listDriveFolderMedia,
   listTransfers,
   onDeviceChanged,
   onPhoneMediaDeleted,
@@ -39,6 +41,7 @@ import {
   pauseAllTransfers,
   pauseTransfer,
   refreshDevices,
+  requestDriveThumbnail,
   requestThumbnail,
   resetOauthConfig,
   resolveDriveFolder,
@@ -59,6 +62,7 @@ import type {
   AuthStatus,
   Destination,
   DeviceInfo,
+  DriveMediaItem,
   MediaItem,
   ResolvedFolder,
   ScanProgressEvent,
@@ -85,11 +89,24 @@ export interface TransferSpeedEntry {
 }
 
 export interface AppStoreContextValue {
+  activeView: "phone" | "drive";
+  setActiveView: (view: "phone" | "drive") => void;
   devices: DeviceInfo[];
   activeDeviceId: string | null;
   activeDevice: DeviceInfo | null;
   mediaItems: MediaItem[];
   filteredMediaItems: MediaItem[];
+  driveMediaItems: DriveMediaItem[];
+  filteredDriveMediaItems: DriveMediaItem[];
+  driveLoading: boolean;
+  driveLoadingMore: boolean;
+  driveNextPageToken: string | null;
+  driveError: string | null;
+  driveMediaFilter: MediaFilter;
+  driveSearchQuery: string;
+  driveSortBy: MediaSortBy;
+  driveThumbnailUrls: Record<string, string | null>;
+  drivePreviewItem: DriveMediaItem | null;
   scanProgress: ScanProgressEvent | null;
   scanning: boolean;
   scanError: string | null;
@@ -100,6 +117,7 @@ export interface AppStoreContextValue {
   searchQuery: string;
   sortBy: MediaSortBy;
   groupByDate: boolean;
+  deleteAfterUpload: boolean;
   destinations: Destination[];
   activeDestinationId: string | null;
   activeDestination: Destination | null;
@@ -131,7 +149,17 @@ export interface AppStoreContextValue {
   setSearchQuery: (query: string) => void;
   setSortBy: (sort: MediaSortBy) => void;
   setGroupByDate: (grouped: boolean) => void;
+  setDeleteAfterUpload: (enabled: boolean) => void;
   resetFilters: () => void;
+  setDriveMediaFilter: (filter: MediaFilter) => void;
+  setDriveSearchQuery: (query: string) => void;
+  setDriveSortBy: (sort: MediaSortBy) => void;
+  resetDriveFilters: () => void;
+  setDrivePreviewItem: (item: DriveMediaItem | null) => void;
+  requestDriveThumbnailForItem: (item: DriveMediaItem) => void;
+  refreshDriveFolderAction: () => Promise<void>;
+  loadMoreDriveMediaAction: () => Promise<void>;
+  openDriveDestinationAction: (destinationId: string) => void;
   toggleSelectItem: (id: string, shiftKey?: boolean) => void;
   toggleSelectDay: (ids: string[]) => void;
   selectAllVisible: () => void;
@@ -201,10 +229,10 @@ function readInitialGroupByDate(): boolean {
   }
 }
 
-function popLatestQueuedThumb(
-  queue: Map<string, MediaItem>
-): [string, MediaItem] | undefined {
-  let latest: [string, MediaItem] | undefined;
+function popLatestQueuedThumb<T>(
+  queue: Map<string, T>
+): [string, T] | undefined {
+  let latest: [string, T] | undefined;
   for (const entry of queue.entries()) {
     latest = entry;
   }
@@ -538,10 +566,62 @@ function createBrowserDemoState() {
     ffmpegPath: "C:\\ffmpeg\\bin\\ffmpeg.exe",
   };
 
+  const driveMediaItems: DriveMediaItem[] = [
+    {
+      id: "demo-drive-1",
+      folderId: "1DemoCameraBackupsFolder",
+      filename: "4K_Sunset_Dock.mp4",
+      mediaType: "video",
+      mimeType: "video/mp4",
+      sizeBytes: 4_402_341_478,
+      modifiedEpoch: day1,
+      durationMs: 258_000,
+      width: 3840,
+      height: 2160,
+      thumbnailLink: null,
+      webViewLink: "https://drive.google.com/file/d/demo-drive-1/view",
+    },
+    {
+      id: "demo-drive-2",
+      folderId: "1DemoCameraBackupsFolder",
+      filename: "RAW_Studio_Portrait.dng",
+      mediaType: "photo",
+      mimeType: "image/x-adobe-dng",
+      sizeBytes: 34_603_008,
+      modifiedEpoch: day1 - 1200,
+      durationMs: null,
+      width: 4080,
+      height: 3072,
+      thumbnailLink: null,
+      webViewLink: "https://drive.google.com/file/d/demo-drive-2/view",
+    },
+    {
+      id: "demo-drive-3",
+      folderId: "1DemoCameraBackupsFolder",
+      filename: "IMG_20261216_192201.jpg",
+      mediaType: "photo",
+      mimeType: "image/jpeg",
+      sizeBytes: 4_823_449,
+      modifiedEpoch: day2 + 1200,
+      durationMs: null,
+      width: 4032,
+      height: 3024,
+      thumbnailLink: null,
+      webViewLink: "https://drive.google.com/file/d/demo-drive-3/view",
+    },
+  ];
+  const driveThumbnailUrls: Record<string, string | null> = {
+    "demo-drive-1": makeDemoThumb("Drive_4K", "rgb(59,130,246)"),
+    "demo-drive-2": makeDemoThumb("RAW_DNG", "rgb(245,158,11)"),
+    "demo-drive-3": makeDemoThumb("Drive_JPG", "rgb(34,197,94)"),
+  };
+
   return {
     devices,
     mediaItems,
     thumbnailUrls,
+    driveMediaItems,
+    driveThumbnailUrls,
     destinations,
     authStatus,
     transfers,
@@ -572,6 +652,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const demoModeRef = useRef<boolean>(isBrowserDemoMode());
   const demoMode = demoModeRef.current;
 
+  const [activeView, setActiveView] = useState<"phone" | "drive">("phone");
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [activeDeviceId, setActiveDeviceId] = useState<string | null>(null);
   const [mediaItems, setMediaItemsState] = useState<MediaItem[]>([]);
@@ -588,6 +669,23 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const [groupByDate, setGroupByDateState] = useState<boolean>(
     readInitialGroupByDate
   );
+  const [deleteAfterUpload, setDeleteAfterUpload] = useState(false);
+
+  const [driveMediaItems, setDriveMediaItems] = useState<DriveMediaItem[]>([]);
+  const [driveLoading, setDriveLoading] = useState(false);
+  const [driveLoadingMore, setDriveLoadingMore] = useState(false);
+  const [driveNextPageToken, setDriveNextPageToken] = useState<string | null>(
+    null
+  );
+  const [driveError, setDriveError] = useState<string | null>(null);
+  const [driveMediaFilter, setDriveMediaFilter] = useState<MediaFilter>("all");
+  const [driveSearchQuery, setDriveSearchQuery] = useState("");
+  const [driveSortBy, setDriveSortBy] = useState<MediaSortBy>("newest");
+  const [driveThumbnailUrls, setDriveThumbnailUrls] = useState<
+    Record<string, string | null>
+  >({});
+  const [drivePreviewItem, setDrivePreviewItem] =
+    useState<DriveMediaItem | null>(null);
 
   const [destinations, setDestinations] = useState<Destination[]>([]);
   const [activeDestinationId, setActiveDestinationId] = useState<string | null>(null);
@@ -651,6 +749,15 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const thumbQueueRef = useRef<Map<string, MediaItem>>(new Map());
   const activeThumbWorkersRef = useRef(0);
 
+  const driveLoadSeqRef = useRef(0);
+  const lastLoadedDriveFolderRef = useRef<string | null>(null);
+  const dirtyDriveFoldersRef = useRef<Set<string>>(new Set());
+  const driveThumbEpochRef = useRef(0);
+  const driveThumbUrlsRef = useRef<Record<string, string | null>>({});
+  const driveThumbInFlightRef = useRef<Set<string>>(new Set());
+  const driveThumbQueueRef = useRef<Map<string, DriveMediaItem>>(new Map());
+  const activeDriveThumbWorkersRef = useRef(0);
+
   const resetThumbnails = useCallback(() => {
     thumbEpochRef.current += 1;
     thumbUrlsRef.current = {};
@@ -658,6 +765,55 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     thumbQueueRef.current.clear();
     setThumbnailUrls({});
   }, []);
+
+  const resetDriveThumbnails = useCallback(() => {
+    driveThumbEpochRef.current += 1;
+    driveThumbUrlsRef.current = {};
+    driveThumbInFlightRef.current.clear();
+    driveThumbQueueRef.current.clear();
+    setDriveThumbnailUrls({});
+  }, []);
+
+  const hydrateCachedDriveThumbnails = useCallback(
+    async (items: DriveMediaItem[], epoch: number) => {
+      if (demoMode || items.length === 0) {
+        return;
+      }
+      const missing = items.filter(
+        (item) => driveThumbUrlsRef.current[item.id] === undefined
+      );
+      if (missing.length === 0) {
+        return;
+      }
+      try {
+        const cached = await getCachedDriveThumbnails(missing);
+        if (
+          !mountedRef.current ||
+          epoch !== driveThumbEpochRef.current ||
+          !cached ||
+          typeof cached !== "object"
+        ) {
+          return;
+        }
+        const updates: Record<string, string> = {};
+        let hasUpdates = false;
+        for (const [id, url] of Object.entries(cached)) {
+          if (url && driveThumbUrlsRef.current[id] === undefined) {
+            driveThumbUrlsRef.current[id] = url;
+            driveThumbQueueRef.current.delete(id);
+            updates[id] = url;
+            hasUpdates = true;
+          }
+        }
+        if (hasUpdates) {
+          setDriveThumbnailUrls((prev) => ({ ...prev, ...updates }));
+        }
+      } catch {
+        // Ignore Drive cache lookup failure; lazy queue handles on-demand thumbnails
+      }
+    },
+    [demoMode]
+  );
 
   const hydrateCachedThumbnails = useCallback(
     async (items: MediaItem[], epoch: number) => {
@@ -714,6 +870,17 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         sortBy,
       }),
     [mediaItems, activeAlbum, mediaFilter, searchQuery, sortBy]
+  );
+
+  const filteredDriveMediaItems = useMemo(
+    () =>
+      filterAndSortMedia(driveMediaItems, {
+        activeAlbum: null,
+        mediaFilter: driveMediaFilter,
+        searchQuery: driveSearchQuery,
+        sortBy: driveSortBy,
+      }),
+    [driveMediaItems, driveMediaFilter, driveSearchQuery, driveSortBy]
   );
 
   const activeDestination = useMemo(
@@ -802,6 +969,87 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     void runScanForDevice(activeDevice.id);
   }, [activeDevice, demoMode, resetThumbnails, runScanForDevice, setMediaItems]);
 
+  const loadDriveFolderPage = useCallback(
+    async (folderId: string, pageToken: string | null, append: boolean) => {
+      if (demoMode) {
+        return;
+      }
+      const seq = ++driveLoadSeqRef.current;
+      if (append) {
+        setDriveLoadingMore(true);
+      } else {
+        setDriveLoading(true);
+        setDriveError(null);
+        setDriveMediaItems([]);
+        setDriveNextPageToken(null);
+        setDrivePreviewItem(null);
+        resetDriveThumbnails();
+      }
+      const thumbEpoch = driveThumbEpochRef.current;
+
+      try {
+        const page = await listDriveFolderMedia(folderId, pageToken);
+        if (!mountedRef.current || seq !== driveLoadSeqRef.current) {
+          return;
+        }
+        lastLoadedDriveFolderRef.current = folderId;
+        dirtyDriveFoldersRef.current.delete(folderId);
+        setDriveNextPageToken(page.nextPageToken);
+        setDriveMediaItems((prev) => {
+          if (!append) {
+            return page.items;
+          }
+          const seen = new Set(prev.map((item) => item.id));
+          const additions = page.items.filter((item) => !seen.has(item.id));
+          return additions.length > 0 ? [...prev, ...additions] : prev;
+        });
+        void hydrateCachedDriveThumbnails(page.items, thumbEpoch);
+      } catch (err) {
+        if (!mountedRef.current || seq !== driveLoadSeqRef.current) {
+          return;
+        }
+        setDriveError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (mountedRef.current && seq === driveLoadSeqRef.current) {
+          setDriveLoading(false);
+          setDriveLoadingMore(false);
+        }
+      }
+    },
+    [demoMode, hydrateCachedDriveThumbnails, resetDriveThumbnails]
+  );
+
+  useEffect(() => {
+    if (demoMode || activeView !== "drive") {
+      return;
+    }
+    if (!authStatus.signedIn || !activeDestination) {
+      driveLoadSeqRef.current += 1;
+      lastLoadedDriveFolderRef.current = null;
+      setDriveLoading(false);
+      setDriveLoadingMore(false);
+      setDriveError(null);
+      setDriveMediaItems([]);
+      setDriveNextPageToken(null);
+      setDrivePreviewItem(null);
+      resetDriveThumbnails();
+      return;
+    }
+    const folderId = activeDestination.folderId;
+    const isDirty = dirtyDriveFoldersRef.current.has(folderId);
+    if (lastLoadedDriveFolderRef.current === folderId && !isDirty) {
+      return;
+    }
+    void loadDriveFolderPage(folderId, null, false);
+  }, [
+    activeDestination,
+    activeView,
+    authStatus.signedIn,
+    demoMode,
+    loadDriveFolderPage,
+    resetDriveThumbnails,
+  ]);
+
   const applyDevicesUpdate = useCallback((nextDevices: DeviceInfo[]) => {
     setDevices(nextDevices);
     setActiveDeviceId((prev) => pickPreferredDeviceId(nextDevices, prev));
@@ -857,6 +1105,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       setMediaItems(demo.mediaItems);
       thumbUrlsRef.current = demo.thumbnailUrls;
       setThumbnailUrls(demo.thumbnailUrls);
+      setDriveMediaItems(demo.driveMediaItems);
+      driveThumbUrlsRef.current = demo.driveThumbnailUrls;
+      setDriveThumbnailUrls(demo.driveThumbnailUrls);
       setDestinations(demo.destinations);
       setActiveDestinationId(demo.destinations[0]?.id ?? null);
       setAuthStatus(demo.authStatus);
@@ -1088,6 +1339,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           if (task.id !== progress.taskId) {
             return task;
           }
+          if (progress.state === "completed") {
+            dirtyDriveFoldersRef.current.add(task.destinationFolderId);
+          }
           return {
             ...task,
             state: progress.state,
@@ -1239,14 +1493,138 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     [demoMode, requestThumbnailForItem]
   );
 
+  const pumpDriveThumbnailQueue = useCallback(() => {
+    while (
+      activeDriveThumbWorkersRef.current < MAX_CONCURRENT_THUMBS &&
+      driveThumbQueueRef.current.size > 0
+    ) {
+      const nextEntry = popLatestQueuedThumb(driveThumbQueueRef.current);
+      if (!nextEntry) {
+        break;
+      }
+      const [itemId, item] = nextEntry;
+
+      if (
+        itemId in driveThumbUrlsRef.current ||
+        driveThumbInFlightRef.current.has(itemId)
+      ) {
+        continue;
+      }
+
+      const epoch = driveThumbEpochRef.current;
+      driveThumbInFlightRef.current.add(itemId);
+      activeDriveThumbWorkersRef.current += 1;
+
+      void requestDriveThumbnail(item)
+        .then((url) => {
+          if (epoch !== driveThumbEpochRef.current) {
+            return;
+          }
+          driveThumbUrlsRef.current[itemId] = url;
+          setDriveThumbnailUrls((prev) =>
+            prev[itemId] === url ? prev : { ...prev, [itemId]: url }
+          );
+        })
+        .catch(() => {
+          if (epoch !== driveThumbEpochRef.current) {
+            return;
+          }
+          driveThumbUrlsRef.current[itemId] = null;
+          setDriveThumbnailUrls((prev) =>
+            prev[itemId] === null ? prev : { ...prev, [itemId]: null }
+          );
+        })
+        .finally(() => {
+          driveThumbInFlightRef.current.delete(itemId);
+          activeDriveThumbWorkersRef.current = Math.max(
+            0,
+            activeDriveThumbWorkersRef.current - 1
+          );
+          pumpDriveThumbnailQueue();
+        });
+    }
+  }, []);
+
+  const requestDriveThumbnailForItem = useCallback(
+    (item: DriveMediaItem) => {
+      if (
+        item.id in driveThumbUrlsRef.current ||
+        driveThumbInFlightRef.current.has(item.id)
+      ) {
+        return;
+      }
+      if (driveThumbQueueRef.current.has(item.id)) {
+        driveThumbQueueRef.current.delete(item.id);
+      }
+      driveThumbQueueRef.current.set(item.id, item);
+
+      while (driveThumbQueueRef.current.size > MAX_PENDING_THUMBS) {
+        const oldestKey = driveThumbQueueRef.current.keys().next().value as
+          | string
+          | undefined;
+        if (oldestKey === undefined) {
+          break;
+        }
+        driveThumbQueueRef.current.delete(oldestKey);
+      }
+
+      pumpDriveThumbnailQueue();
+    },
+    [pumpDriveThumbnailQueue]
+  );
+
+  const refreshDriveFolderAction = useCallback(async () => {
+    if (demoMode || !authStatus.signedIn || !activeDestination) {
+      return;
+    }
+    await loadDriveFolderPage(activeDestination.folderId, null, false);
+  }, [activeDestination, authStatus.signedIn, demoMode, loadDriveFolderPage]);
+
+  const loadMoreDriveMediaAction = useCallback(async () => {
+    if (
+      demoMode ||
+      !authStatus.signedIn ||
+      !activeDestination ||
+      !driveNextPageToken ||
+      driveLoading ||
+      driveLoadingMore
+    ) {
+      return;
+    }
+    await loadDriveFolderPage(
+      activeDestination.folderId,
+      driveNextPageToken,
+      true
+    );
+  }, [
+    activeDestination,
+    authStatus.signedIn,
+    demoMode,
+    driveLoading,
+    driveLoadingMore,
+    driveNextPageToken,
+    loadDriveFolderPage,
+  ]);
+
+  const openDriveDestinationAction = useCallback((destinationId: string) => {
+    setActiveDestinationId(destinationId);
+    setActiveView("drive");
+  }, []);
+
+  const resetDriveFilters = useCallback(() => {
+    setDriveMediaFilter("all");
+    setDriveSearchQuery("");
+  }, []);
+
   const clearThumbnailCacheAction = useCallback(async () => {
     if (demoMode) {
       return 24_500_000;
     }
     const cleared = await clearThumbnailCache();
     resetThumbnails();
+    resetDriveThumbnails();
     return cleared;
-  }, [demoMode, resetThumbnails]);
+  }, [demoMode, resetDriveThumbnails, resetThumbnails]);
 
   const refreshDevicesAction = useCallback(async () => {
     if (demoMode) {
@@ -1659,7 +2037,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           driveFileId: null,
           state: "queued",
           errorMessage: null,
-          deleteAfterUpload: false,
+          deleteAfterUpload,
           createdAt: now,
           updatedAt: now,
         }));
@@ -1669,7 +2047,12 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      await enqueueTransfers(itemsToUpload, dest.id, settings.skipDuplicates);
+      await enqueueTransfers(
+        itemsToUpload,
+        dest.id,
+        settings.skipDuplicates,
+        deleteAfterUpload
+      );
       await refreshTransfers();
       setSelectedIds(new Set());
       lastAnchorIdRef.current = null;
@@ -1681,6 +2064,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     }
   }, [
     activeDestinationId,
+    deleteAfterUpload,
     demoMode,
     destinations,
     mediaItems,
@@ -1808,11 +2192,24 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<AppStoreContextValue>(
     () => ({
+      activeView,
+      setActiveView,
       devices,
       activeDeviceId,
       activeDevice,
       mediaItems,
       filteredMediaItems,
+      driveMediaItems,
+      filteredDriveMediaItems,
+      driveLoading,
+      driveLoadingMore,
+      driveNextPageToken,
+      driveError,
+      driveMediaFilter,
+      driveSearchQuery,
+      driveSortBy,
+      driveThumbnailUrls,
+      drivePreviewItem,
       scanProgress,
       scanning,
       scanError,
@@ -1823,6 +2220,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       searchQuery,
       sortBy,
       groupByDate,
+      deleteAfterUpload,
       destinations,
       activeDestinationId,
       activeDestination,
@@ -1854,7 +2252,17 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       setSearchQuery,
       setSortBy,
       setGroupByDate,
+      setDeleteAfterUpload,
       resetFilters,
+      setDriveMediaFilter,
+      setDriveSearchQuery,
+      setDriveSortBy,
+      resetDriveFilters,
+      setDrivePreviewItem,
+      requestDriveThumbnailForItem,
+      refreshDriveFolderAction,
+      loadMoreDriveMediaAction,
+      openDriveDestinationAction,
       toggleSelectItem,
       toggleSelectDay,
       selectAllVisible,
@@ -1899,11 +2307,23 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       refreshToolStatus,
     }),
     [
+      activeView,
       devices,
       activeDeviceId,
       activeDevice,
       mediaItems,
       filteredMediaItems,
+      driveMediaItems,
+      filteredDriveMediaItems,
+      driveLoading,
+      driveLoadingMore,
+      driveNextPageToken,
+      driveError,
+      driveMediaFilter,
+      driveSearchQuery,
+      driveSortBy,
+      driveThumbnailUrls,
+      drivePreviewItem,
       scanProgress,
       scanning,
       scanError,
@@ -1914,6 +2334,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       searchQuery,
       sortBy,
       groupByDate,
+      deleteAfterUpload,
       destinations,
       activeDestinationId,
       activeDestination,
@@ -1941,6 +2362,11 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       rescanActiveDevice,
       setGroupByDate,
       resetFilters,
+      resetDriveFilters,
+      requestDriveThumbnailForItem,
+      refreshDriveFolderAction,
+      loadMoreDriveMediaAction,
+      openDriveDestinationAction,
       toggleSelectItem,
       toggleSelectDay,
       selectAllVisible,
