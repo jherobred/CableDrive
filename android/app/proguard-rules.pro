@@ -1,0 +1,2 @@
+-keep class com.jhems.cabledrive.data.** { *; }
+-keep class com.jhems.cabledrive.transfer.** { *; }

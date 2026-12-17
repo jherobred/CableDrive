@@ -1,6 +1,6 @@
 # CableDrive
 
-Windows desktop app for browsing Android photos and videos over USB and uploading them to any Google Drive folder with resumable chunked transfers.
+Windows desktop app and Android companion app for browsing phone photos and videos and uploading them to any Google Drive folder with resumable chunked transfers.
 
 ![CableDrive Workbench](docs/screenshots/workbench.png)
 
@@ -10,10 +10,11 @@ Windows desktop app for browsing Android photos and videos over USB and uploadin
 
 ## Download
 
-Get the latest Windows build from [GitHub Releases](https://github.com/jherobred/CableDrive/releases/latest):
+Get the latest Windows and Android builds from [GitHub Releases](https://github.com/jherobred/CableDrive/releases/latest):
 
-- **`CableDrive-Setup-<version>.exe`**: Designed dark studio installer and uninstaller (per-user install, no admin prompt, Start Menu and optional Desktop shortcut, Windows Apps entry).
-- **`CableDrive-<version>-portable.exe`**: Standalone executable with nothing to install.
+- **`CableDrive-Setup-<version>.exe`**: Designed dark studio Windows installer and uninstaller (per-user install, no admin prompt, Start Menu and optional Desktop shortcut, Windows Apps entry).
+- **`CableDrive-<version>-portable.exe`**: Standalone Windows executable with nothing to install.
+- **`CableDrive-<version>.apk`**: Standalone Android mobile app (Android 10+, sideload APK, reuses the same Google Cloud Desktop OAuth `client_secret_*.json`).
 - **`SHA256SUMS.txt`**: SHA-256 checksums for every release binary.
 
 > Windows SmartScreen may show a warning on first launch because the release binaries are unsigned. Click **More info** then **Run anyway** if you choose to run the prebuilt binary, or build from source below.
@@ -32,9 +33,8 @@ Get the latest Windows build from [GitHub Releases](https://github.com/jherobred
 
 ## Requirements
 
-- Windows 10 or Windows 11 (x64) with Microsoft Edge WebView2 Runtime
-- Android phone connected via USB
-- Optional: Android SDK Platform Tools (`adb.exe`) and `ffmpeg.exe` on `PATH` (or configured in Settings) for ADB Fast Mode and video frame thumbnails
+- **Windows desktop**: Windows 10 or Windows 11 (x64) with Microsoft Edge WebView2 Runtime, Android phone connected via USB, and optional `adb.exe` / `ffmpeg.exe` on `PATH` (or configured in Settings) for ADB Fast Mode and video frame thumbnails
+- **Android app**: Android 10 (API 29) or newer with sideloading enabled
 
 ## Google Drive OAuth Setup
 
@@ -57,7 +57,14 @@ Build the designed Windows installer, portable `.exe`, and `SHA256SUMS.txt` into
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
 
-Run tests:
+Build the Android APK (`android/app/build/outputs/apk/release/app-release.apk`) and run Android unit tests:
+
+```powershell
+cd android
+.\gradlew.bat testDebugUnitTest assembleRelease
+```
+
+Run desktop tests:
 
 ```powershell
 npm test
@@ -67,6 +74,7 @@ cargo test --manifest-path installer/Cargo.toml
 
 ## Tech Stack & License
 
-- **Backend**: Tauri 2, Rust (`tokio`, `reqwest`, `rusqlite`, `windows`, `image`)
-- **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, `@tanstack/react-virtual`
+- **Desktop Backend**: Tauri 2, Rust (`tokio`, `reqwest`, `rusqlite`, `windows`, `image`)
+- **Desktop Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, `@tanstack/react-virtual`
+- **Android**: Kotlin, Jetpack Compose, Material 3, Android Keystore, SQLite WAL
 - **License**: [MIT](LICENSE)
