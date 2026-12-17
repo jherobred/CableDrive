@@ -10,26 +10,41 @@ import {
   type ReactNode,
 } from "react";
 import {
+  cancelTransfer,
+  clearCompletedTransfers,
   clearThumbnailCache,
   DEFAULT_AUTH_STATUS,
   DEFAULT_SETTINGS,
   DEFAULT_TOOL_STATUS,
   deleteDestination,
+  enqueueTransfers,
   getAuthStatus,
   getDevices,
   getSettings,
   getStagingFreeBytes,
   getToolStatus,
+  importOauthClientJson,
+  isTauriRuntime,
   listDestinations,
   listTransfers,
   onDeviceChanged,
   onScanProgress,
   onTransferProgress,
+  pauseAllTransfers,
+  pauseTransfer,
   refreshDevices,
   requestThumbnail,
+  resetOauthConfig,
   resolveDriveFolder,
+  resumeAllTransfers,
+  resumeTransfer,
+  retryTransfer,
   saveDestination,
+  saveOauthClientManual,
+  saveSettings,
   scanDeviceMedia,
+  signOutGoogle,
+  startGoogleSignIn,
   togglePinDestination,
   type SaveDestinationInput,
 } from "../api/tauri";
@@ -78,9 +93,14 @@ export interface AppStoreContextValue {
   sortBy: MediaSortBy;
   destinations: Destination[];
   activeDestinationId: string | null;
+  activeDestination: Destination | null;
+  selectedBytes: number;
   authStatus: AuthStatus;
   transfers: TransferTask[];
   transferSpeeds: Record<string, TransferSpeedEntry>;
+  uploading: boolean;
+  uploadError: string | null;
+  recoveryBannerDismissed: boolean;
   settings: AppSettings;
   toolStatus: ToolStatus;
   stagingFreeBytes: number;
@@ -113,6 +133,26 @@ export interface AppStoreContextValue {
   setAuthStatus: (status: AuthStatus) => void;
   setSettings: (settings: AppSettings) => void;
   setTransfers: (transfers: TransferTask[]) => void;
+  importOAuthClientJsonAction: (jsonContent: string) => Promise<AuthStatus>;
+  saveOAuthClientManualAction: (
+    clientId: string,
+    clientSecret: string
+  ) => Promise<AuthStatus>;
+  startGoogleSignInAction: () => Promise<AuthStatus>;
+  signOutGoogleAction: () => Promise<AuthStatus>;
+  resetOAuthConfigAction: () => Promise<AuthStatus>;
+  saveSettingsAction: (nextSettings: AppSettings) => Promise<AppSettings>;
+  toggleSkipDuplicatesAction: (skip: boolean) => Promise<void>;
+  startUploadAction: () => Promise<void>;
+  clearUploadError: () => void;
+  dismissRecoveryBanner: () => void;
+  pauseTransferAction: (taskId: string) => Promise<void>;
+  resumeTransferAction: (taskId: string) => Promise<void>;
+  retryTransferAction: (taskId: string) => Promise<void>;
+  cancelTransferAction: (taskId: string) => Promise<void>;
+  pauseAllTransfersAction: () => Promise<void>;
+  resumeAllTransfersAction: () => Promise<void>;
+  clearCompletedTransfersAction: () => Promise<number>;
   refreshAuthStatus: () => Promise<AuthStatus>;
   refreshDestinations: () => Promise<Destination[]>;
   refreshTransfers: () => Promise<TransferTask[]>;
@@ -123,6 +163,310 @@ export interface AppStoreContextValue {
 
 const MAX_CONCURRENT_THUMBS = 4;
 const MAX_PENDING_THUMBS = 40;
+
+function isBrowserDemoMode(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  const hasTauri =
+    typeof isTauriRuntime === "function"
+      ? isTauriRuntime()
+      : Boolean(
+          (window as unknown as { __TAURI_INTERNALS__?: unknown })
+            .__TAURI_INTERNALS__
+        );
+  if (hasTauri) {
+    return false;
+  }
+  try {
+    return new URLSearchParams(window.location.search).get("demo") === "1";
+  } catch {
+    return false;
+  }
+}
+
+function makeDemoThumb(title: string, accentRgb: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320"><rect width="320" height="320" fill="rgb(20,23,29)"/><rect x="18" y="18" width="284" height="284" rx="10" fill="rgb(28,32,40)" stroke="rgb(38,43,54)" stroke-width="2"/><circle cx="105" cy="112" r="28" fill="${accentRgb}" opacity="0.85"/><path d="M40 248 L122 162 L182 214 L224 176 L280 248 Z" fill="${accentRgb}" opacity="0.55"/><text x="32" y="280" fill="rgb(243,245,248)" font-family="sans-serif" font-size="16">${title}</text></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+function createBrowserDemoState() {
+  const day1 = Math.floor(new Date(2026, 11, 17, 17, 42, 0).getTime() / 1000);
+  const day2 = Math.floor(new Date(2026, 11, 16, 16, 10, 0).getTime() / 1000);
+  const devices: DeviceInfo[] = [
+    {
+      id: "demo-pixel-9",
+      serial: "R5CR9988DEMO",
+      model: "Pixel 9 Pro",
+      transport: "adb",
+      state: "connected",
+      message: null,
+    },
+  ];
+  const mediaItems: MediaItem[] = [
+    {
+      id: "demo-m1",
+      deviceSerial: "R5CR9988DEMO",
+      transport: "adb",
+      devicePath: "/sdcard/DCIM/Camera/4K_Sunset_Dock.mp4",
+      filename: "4K_Sunset_Dock.mp4",
+      album: "Camera",
+      mediaType: "video",
+      mimeType: "video/mp4",
+      sizeBytes: 4_402_341_478,
+      modifiedEpoch: day1,
+      durationMs: 258_000,
+      width: 3840,
+      height: 2160,
+    },
+    {
+      id: "demo-m2",
+      deviceSerial: "R5CR9988DEMO",
+      transport: "adb",
+      devicePath: "/sdcard/DCIM/Camera/IMG_20261217_174205.jpg",
+      filename: "IMG_20261217_174205.jpg",
+      album: "Camera",
+      mediaType: "photo",
+      mimeType: "image/jpeg",
+      sizeBytes: 6_710_886,
+      modifiedEpoch: day1 - 600,
+      durationMs: null,
+      width: 4032,
+      height: 3024,
+    },
+    {
+      id: "demo-m3",
+      deviceSerial: "R5CR9988DEMO",
+      transport: "adb",
+      devicePath: "/sdcard/DCIM/Camera/Studio_BTS_Clip.mp4",
+      filename: "Studio_BTS_Clip.mp4",
+      album: "Camera",
+      mediaType: "video",
+      mimeType: "video/mp4",
+      sizeBytes: 1_503_238_553,
+      modifiedEpoch: day1 - 3600,
+      durationMs: 92_000,
+      width: 3840,
+      height: 2160,
+    },
+    {
+      id: "demo-m4",
+      deviceSerial: "R5CR9988DEMO",
+      transport: "adb",
+      devicePath: "/sdcard/DCIM/Camera/IMG_20261217_141510.jpg",
+      filename: "IMG_20261217_141510.jpg",
+      album: "Camera",
+      mediaType: "photo",
+      mimeType: "image/jpeg",
+      sizeBytes: 5_242_880,
+      modifiedEpoch: day1 - 7200,
+      durationMs: null,
+      width: 4032,
+      height: 3024,
+    },
+    {
+      id: "demo-m5",
+      deviceSerial: "R5CR9988DEMO",
+      transport: "adb",
+      devicePath: "/sdcard/Movies/Screenrecordings/Screen_Recording_01.mp4",
+      filename: "Screen_Recording_01.mp4",
+      album: "Screenrecordings",
+      mediaType: "video",
+      mimeType: "video/mp4",
+      sizeBytes: 713_031_680,
+      modifiedEpoch: day2 + 3600,
+      durationMs: 145_000,
+      width: 2400,
+      height: 1080,
+    },
+    {
+      id: "demo-m6",
+      deviceSerial: "R5CR9988DEMO",
+      transport: "adb",
+      devicePath: "/sdcard/DCIM/Camera/IMG_20261216_192201.jpg",
+      filename: "IMG_20261216_192201.jpg",
+      album: "Camera",
+      mediaType: "photo",
+      mimeType: "image/jpeg",
+      sizeBytes: 4_823_449,
+      modifiedEpoch: day2 + 1200,
+      durationMs: null,
+      width: 4032,
+      height: 3024,
+    },
+    {
+      id: "demo-m7",
+      deviceSerial: "R5CR9988DEMO",
+      transport: "adb",
+      devicePath: "/sdcard/DCIM/Camera/Timelapse_Harbor.mp4",
+      filename: "Timelapse_Harbor.mp4",
+      album: "Camera",
+      mediaType: "video",
+      mimeType: "video/mp4",
+      sizeBytes: 2_362_232_012,
+      modifiedEpoch: day2,
+      durationMs: 184_000,
+      width: 3840,
+      height: 2160,
+    },
+    {
+      id: "demo-m8",
+      deviceSerial: "R5CR9988DEMO",
+      transport: "adb",
+      devicePath: "/sdcard/DCIM/Camera/IMG_20261216_161044.jpg",
+      filename: "IMG_20261216_161044.jpg",
+      album: "Camera",
+      mediaType: "photo",
+      mimeType: "image/jpeg",
+      sizeBytes: 5_976_883,
+      modifiedEpoch: day2 - 900,
+      durationMs: null,
+      width: 4032,
+      height: 3024,
+    },
+  ];
+  const thumbnailUrls: Record<string, string | null> = {
+    "demo-m1": makeDemoThumb("4K_Sunset", "rgb(59,130,246)"),
+    "demo-m2": makeDemoThumb("IMG_174205", "rgb(34,197,94)"),
+    "demo-m3": makeDemoThumb("Studio_BTS", "rgb(245,158,11)"),
+    "demo-m4": makeDemoThumb("IMG_141510", "rgb(59,130,246)"),
+    "demo-m5": makeDemoThumb("Screen_01", "rgb(154,163,178)"),
+    "demo-m6": makeDemoThumb("IMG_192201", "rgb(34,197,94)"),
+    "demo-m7": makeDemoThumb("Timelapse", "rgb(59,130,246)"),
+    "demo-m8": makeDemoThumb("IMG_161044", "rgb(245,158,11)"),
+  };
+  const destinations: Destination[] = [
+    {
+      id: "demo-dest-1",
+      folderId: "1DemoCameraBackupsFolder",
+      driveName: "2026 Camera Backups",
+      customLabel: null,
+      url: "https://drive.google.com/drive/folders/1DemoCameraBackupsFolder",
+      isSharedDrive: false,
+      pinned: true,
+      lastUsedAt: day1,
+      createdAt: day2,
+    },
+    {
+      id: "demo-dest-2",
+      folderId: "1Demo4KRawSharedDrive",
+      driveName: "4K Raw Footage",
+      customLabel: null,
+      url: "https://drive.google.com/drive/folders/1Demo4KRawSharedDrive",
+      isSharedDrive: true,
+      pinned: false,
+      lastUsedAt: day2,
+      createdAt: day2 - 86400,
+    },
+  ];
+  const authStatus: AuthStatus = {
+    configured: true,
+    signedIn: true,
+    email: "alex@example.com",
+    name: "Alex Rivera",
+    clientIdHint: "948271635042...nt.com",
+  };
+  const transfers: TransferTask[] = [
+    {
+      id: "demo-t1",
+      deviceSerial: "R5CR9988DEMO",
+      transport: "adb",
+      devicePath: "/sdcard/DCIM/Camera/4K_Sunset_Dock.mp4",
+      filename: "4K_Sunset_Dock.mp4",
+      mimeType: "video/mp4",
+      totalBytes: 4_402_341_478,
+      stagedPath: null,
+      destinationFolderId: "1DemoCameraBackupsFolder",
+      destinationName: "2026 Camera Backups",
+      sessionUri: "https://www.googleapis.com/upload/drive/v3/files?upload_id=demo1",
+      bytesUploaded: 1_932_735_283,
+      driveFileId: null,
+      state: "uploading",
+      errorMessage: null,
+      createdAt: day1,
+      updatedAt: day1 + 25,
+    },
+    {
+      id: "demo-t2",
+      deviceSerial: "R5CR9988DEMO",
+      transport: "adb",
+      devicePath: "/sdcard/DCIM/Camera/Studio_BTS_Clip.mp4",
+      filename: "Studio_BTS_Clip.mp4",
+      mimeType: "video/mp4",
+      totalBytes: 1_503_238_553,
+      stagedPath: null,
+      destinationFolderId: "1DemoCameraBackupsFolder",
+      destinationName: "2026 Camera Backups",
+      sessionUri: "https://www.googleapis.com/upload/drive/v3/files?upload_id=demo2",
+      bytesUploaded: 440_401_920,
+      driveFileId: null,
+      state: "paused",
+      errorMessage: null,
+      createdAt: day1 - 120,
+      updatedAt: day1 - 60,
+    },
+    {
+      id: "demo-t3",
+      deviceSerial: "R5CR9988DEMO",
+      transport: "adb",
+      devicePath: "/sdcard/DCIM/Camera/IMG_20261217_174205.jpg",
+      filename: "IMG_20261217_174205.jpg",
+      mimeType: "image/jpeg",
+      totalBytes: 6_710_886,
+      stagedPath: null,
+      destinationFolderId: "1DemoCameraBackupsFolder",
+      destinationName: "2026 Camera Backups",
+      sessionUri: null,
+      bytesUploaded: 6_710_886,
+      driveFileId: "1DemoUploadedDriveFileId",
+      state: "completed",
+      errorMessage: null,
+      createdAt: day1 - 300,
+      updatedAt: day1 - 290,
+    },
+    {
+      id: "demo-t4",
+      deviceSerial: "R5CR9988DEMO",
+      transport: "adb",
+      devicePath: "/sdcard/Movies/Screenrecordings/Screen_Recording_01.mp4",
+      filename: "Screen_Recording_01.mp4",
+      mimeType: "video/mp4",
+      totalBytes: 713_031_680,
+      stagedPath: null,
+      destinationFolderId: "1Demo4KRawSharedDrive",
+      destinationName: "4K Raw Footage",
+      sessionUri: null,
+      bytesUploaded: 0,
+      driveFileId: null,
+      state: "failed",
+      errorMessage: "Network connection reset while uploading chunk.",
+      createdAt: day1 - 500,
+      updatedAt: day1 - 480,
+    },
+  ];
+  const transferSpeeds: Record<string, TransferSpeedEntry> = {
+    "demo-t1": { speedBps: 28_400_000, etaSeconds: 87 },
+  };
+  const toolStatus: ToolStatus = {
+    adbFound: true,
+    adbPath: "C:\\platform-tools\\adb.exe",
+    ffmpegFound: true,
+    ffmpegPath: "C:\\ffmpeg\\bin\\ffmpeg.exe",
+  };
+
+  return {
+    devices,
+    mediaItems,
+    thumbnailUrls,
+    destinations,
+    authStatus,
+    transfers,
+    transferSpeeds,
+    toolStatus,
+    stagingFreeBytes: 148_500_000_000,
+    selectedIds: new Set(["demo-m3", "demo-m4"]),
+  };
+}
 
 const AppStoreContext = createContext<AppStoreContextValue | null>(null);
 
@@ -141,6 +485,9 @@ function pickPreferredDeviceId(
 }
 
 export function AppStoreProvider({ children }: { children: ReactNode }) {
+  const demoModeRef = useRef<boolean>(isBrowserDemoMode());
+  const demoMode = demoModeRef.current;
+
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [activeDeviceId, setActiveDeviceId] = useState<string | null>(null);
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
@@ -160,6 +507,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const [authStatus, setAuthStatus] = useState<AuthStatus>(DEFAULT_AUTH_STATUS);
   const [transfers, setTransfersState] = useState<TransferTask[]>([]);
   const [transferSpeeds, setTransferSpeeds] = useState<Record<string, TransferSpeedEntry>>({});
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [recoveryBannerDismissed, setRecoveryBannerDismissed] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [toolStatus, setToolStatus] = useState<ToolStatus>(DEFAULT_TOOL_STATUS);
   const [stagingFreeBytes, setStagingFreeBytes] = useState<number>(0);
@@ -218,8 +568,29 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     [mediaItems, activeAlbum, mediaFilter, searchQuery, sortBy]
   );
 
+  const activeDestination = useMemo(
+    () => destinations.find((d) => d.id === activeDestinationId) ?? null,
+    [destinations, activeDestinationId]
+  );
+
+  const selectedBytes = useMemo(() => {
+    if (selectedIds.size === 0) {
+      return 0;
+    }
+    let total = 0;
+    for (const item of mediaItems) {
+      if (selectedIds.has(item.id)) {
+        total += item.sizeBytes;
+      }
+    }
+    return total;
+  }, [mediaItems, selectedIds]);
+
   const runScanForDevice = useCallback(
     async (deviceId: string) => {
+      if (demoMode) {
+        return;
+      }
       const seq = ++scanSeqRef.current;
       setScanning(true);
       setScanError(null);
@@ -250,6 +621,9 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
+    if (demoMode) {
+      return;
+    }
     if (!activeDevice || activeDevice.state !== "connected") {
       lastScannedKeyRef.current = null;
       scanSeqRef.current += 1;
@@ -319,6 +693,24 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (demoMode) {
+      const demo = createBrowserDemoState();
+      setDevices(demo.devices);
+      setActiveDeviceId(demo.devices[0]?.id ?? null);
+      setMediaItems(demo.mediaItems);
+      thumbUrlsRef.current = demo.thumbnailUrls;
+      setThumbnailUrls(demo.thumbnailUrls);
+      setDestinations(demo.destinations);
+      setActiveDestinationId(demo.destinations[0]?.id ?? null);
+      setAuthStatus(demo.authStatus);
+      setTransfers(demo.transfers);
+      setTransferSpeeds(demo.transferSpeeds);
+      setToolStatus(demo.toolStatus);
+      setStagingFreeBytes(demo.stagingFreeBytes);
+      setSelectedIds(demo.selectedIds);
+      return;
+    }
+
     let active = true;
 
     async function bootstrap() {
@@ -541,12 +933,18 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   );
 
   const clearThumbnailCacheAction = useCallback(async () => {
+    if (demoMode) {
+      return 24_500_000;
+    }
     const cleared = await clearThumbnailCache();
     resetThumbnails();
     return cleared;
-  }, [resetThumbnails]);
+  }, [demoMode, resetThumbnails]);
 
   const refreshDevicesAction = useCallback(async () => {
+    if (demoMode) {
+      return;
+    }
     setRefreshingDevices(true);
     try {
       const nextDevices = await refreshDevices();
@@ -554,15 +952,18 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     } finally {
       setRefreshingDevices(false);
     }
-  }, [applyDevicesUpdate]);
+  }, [applyDevicesUpdate, demoMode]);
 
   const rescanActiveDevice = useCallback(async () => {
+    if (demoMode) {
+      return;
+    }
     if (!activeDevice || activeDevice.state !== "connected") {
       return;
     }
     lastScannedKeyRef.current = `${activeDevice.id}:${activeDevice.transport}:${activeDevice.state}`;
     await runScanForDevice(activeDevice.id);
-  }, [activeDevice, runScanForDevice]);
+  }, [activeDevice, demoMode, runScanForDevice]);
 
   const resetFilters = useCallback(() => {
     setActiveAlbum(null);
@@ -631,34 +1032,78 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     lastAnchorIdRef.current = null;
   }, []);
 
-  const resolveFolderAction = useCallback(async (url: string) => {
-    return resolveDriveFolder(url);
-  }, []);
+  const resolveFolderAction = useCallback(
+    async (url: string) => {
+      if (demoMode) {
+        return {
+          folderId: `demo-folder-${Date.now()}`,
+          name: "Shared Studio Folder",
+          webViewLink: url,
+          isSharedDrive: false,
+          canAddChildren: true,
+        };
+      }
+      return resolveDriveFolder(url);
+    },
+    [demoMode]
+  );
 
   const saveDestinationAction = useCallback(
     async (input: SaveDestinationInput) => {
+      if (demoMode) {
+        const saved: Destination = {
+          id: `demo-dest-${Date.now()}`,
+          folderId: input.folderId,
+          driveName: input.driveName,
+          customLabel: input.customLabel ?? null,
+          url: input.url,
+          isSharedDrive: input.isSharedDrive,
+          pinned: false,
+          lastUsedAt: Math.floor(Date.now() / 1000),
+          createdAt: Math.floor(Date.now() / 1000),
+        };
+        setDestinations((prev) => [saved, ...prev]);
+        setActiveDestinationId(saved.id);
+        return saved;
+      }
       const saved = await saveDestination(input);
       await refreshDestinations();
       setActiveDestinationId(saved.id);
       return saved;
     },
-    [refreshDestinations]
+    [demoMode, refreshDestinations]
   );
 
   const deleteDestinationAction = useCallback(
     async (id: string) => {
+      if (demoMode) {
+        setDestinations((prev) => {
+          const next = prev.filter((d) => d.id !== id);
+          setActiveDestinationId((curr) =>
+            curr === id ? (next[0]?.id ?? null) : curr
+          );
+          return next;
+        });
+        return;
+      }
       await deleteDestination(id);
       await refreshDestinations();
     },
-    [refreshDestinations]
+    [demoMode, refreshDestinations]
   );
 
   const togglePinDestinationAction = useCallback(
     async (id: string, pinned: boolean) => {
+      if (demoMode) {
+        setDestinations((prev) =>
+          prev.map((d) => (d.id === id ? { ...d, pinned } : d))
+        );
+        return;
+      }
       await togglePinDestination(id, pinned);
       await refreshDestinations();
     },
-    [refreshDestinations]
+    [demoMode, refreshDestinations]
   );
 
   const setOAuthOpen = useCallback((open: boolean) => {
@@ -672,6 +1117,310 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const setQueueOpen = useCallback((open: boolean) => {
     setModals((prev) => ({ ...prev, queueOpen: open }));
   }, []);
+
+  const importOAuthClientJsonAction = useCallback(
+    async (jsonContent: string) => {
+      if (demoMode) {
+        const next: AuthStatus = {
+          configured: true,
+          signedIn: false,
+          email: null,
+          name: null,
+          clientIdHint: "demo-client...nt.com",
+        };
+        setAuthStatus(next);
+        return next;
+      }
+      const next = await importOauthClientJson(jsonContent);
+      setAuthStatus(next);
+      return next;
+    },
+    [demoMode]
+  );
+
+  const saveOAuthClientManualAction = useCallback(
+    async (clientId: string, clientSecret: string) => {
+      if (demoMode) {
+        const next: AuthStatus = {
+          configured: true,
+          signedIn: false,
+          email: null,
+          name: null,
+          clientIdHint:
+            clientId.length > 18
+              ? `${clientId.slice(0, 12)}...${clientId.slice(-6)}`
+              : clientId,
+        };
+        setAuthStatus(next);
+        return next;
+      }
+      const next = await saveOauthClientManual(clientId, clientSecret);
+      setAuthStatus(next);
+      return next;
+    },
+    [demoMode]
+  );
+
+  const startGoogleSignInAction = useCallback(async () => {
+    if (demoMode) {
+      const next: AuthStatus = {
+        configured: true,
+        signedIn: true,
+        email: "alex@example.com",
+        name: "Alex Rivera",
+        clientIdHint: authStatus.clientIdHint || "948271635042...nt.com",
+      };
+      setAuthStatus(next);
+      return next;
+    }
+    const next = await startGoogleSignIn();
+    setAuthStatus(next);
+    return next;
+  }, [authStatus.clientIdHint, demoMode]);
+
+  const signOutGoogleAction = useCallback(async () => {
+    if (demoMode) {
+      const next: AuthStatus = {
+        configured: authStatus.configured,
+        signedIn: false,
+        email: null,
+        name: null,
+        clientIdHint: authStatus.clientIdHint,
+      };
+      setAuthStatus(next);
+      return next;
+    }
+    const next = await signOutGoogle();
+    setAuthStatus(next);
+    return next;
+  }, [authStatus.clientIdHint, authStatus.configured, demoMode]);
+
+  const resetOAuthConfigAction = useCallback(async () => {
+    if (demoMode) {
+      setAuthStatus(DEFAULT_AUTH_STATUS);
+      return DEFAULT_AUTH_STATUS;
+    }
+    const next = await resetOauthConfig();
+    setAuthStatus(next);
+    return next;
+  }, [demoMode]);
+
+  const saveSettingsAction = useCallback(
+    async (nextSettings: AppSettings) => {
+      if (demoMode) {
+        setSettings(nextSettings);
+        return nextSettings;
+      }
+      const saved = await saveSettings(nextSettings);
+      setSettings(saved);
+      void refreshToolStatus();
+      void refreshStagingFreeBytes();
+      return saved;
+    },
+    [demoMode, refreshStagingFreeBytes, refreshToolStatus]
+  );
+
+  const toggleSkipDuplicatesAction = useCallback(
+    async (skip: boolean) => {
+      const nextSettings: AppSettings = {
+        ...settings,
+        skipDuplicates: skip,
+      };
+      setSettings(nextSettings);
+      if (demoMode) {
+        return;
+      }
+      try {
+        const saved = await saveSettings(nextSettings);
+        setSettings(saved);
+      } catch {
+        // Keep local toggle responsive; explicit Settings save surfaces persistence errors
+      }
+    },
+    [demoMode, settings]
+  );
+
+  const clearUploadError = useCallback(() => {
+    setUploadError(null);
+  }, []);
+
+  const dismissRecoveryBanner = useCallback(() => {
+    setRecoveryBannerDismissed(true);
+  }, []);
+
+  const startUploadAction = useCallback(async () => {
+    const dest = destinations.find((d) => d.id === activeDestinationId);
+    const itemsToUpload = mediaItems.filter((item) => selectedIds.has(item.id));
+    if (!dest || itemsToUpload.length === 0) {
+      return;
+    }
+
+    setUploading(true);
+    setUploadError(null);
+    try {
+      if (demoMode) {
+        const now = Math.floor(Date.now() / 1000);
+        const created: TransferTask[] = itemsToUpload.map((item, idx) => ({
+          id: `demo-enqueue-${now}-${idx}`,
+          deviceSerial: item.deviceSerial,
+          transport: item.transport,
+          devicePath: item.devicePath,
+          filename: item.filename,
+          mimeType: item.mimeType,
+          totalBytes: item.sizeBytes,
+          stagedPath: null,
+          destinationFolderId: dest.folderId,
+          destinationName: dest.customLabel || dest.driveName,
+          sessionUri: null,
+          bytesUploaded: 0,
+          driveFileId: null,
+          state: "queued",
+          errorMessage: null,
+          createdAt: now,
+          updatedAt: now,
+        }));
+        setTransfers([...created, ...transfersRef.current]);
+        setSelectedIds(new Set());
+        setModals((prev) => ({ ...prev, queueOpen: true }));
+        return;
+      }
+
+      await enqueueTransfers(itemsToUpload, dest.id, settings.skipDuplicates);
+      await refreshTransfers();
+      setSelectedIds(new Set());
+      lastAnchorIdRef.current = null;
+      setModals((prev) => ({ ...prev, queueOpen: true }));
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploading(false);
+    }
+  }, [
+    activeDestinationId,
+    demoMode,
+    destinations,
+    mediaItems,
+    refreshTransfers,
+    selectedIds,
+    setTransfers,
+    settings.skipDuplicates,
+  ]);
+
+  const pauseTransferAction = useCallback(
+    async (taskId: string) => {
+      if (demoMode) {
+        setTransfers(
+          transfersRef.current.map((t) =>
+            t.id === taskId ? { ...t, state: "paused" } : t
+          )
+        );
+        return;
+      }
+      await pauseTransfer(taskId);
+      await refreshTransfers();
+    },
+    [demoMode, refreshTransfers, setTransfers]
+  );
+
+  const resumeTransferAction = useCallback(
+    async (taskId: string) => {
+      if (demoMode) {
+        setTransfers(
+          transfersRef.current.map((t) =>
+            t.id === taskId ? { ...t, state: "uploading" } : t
+          )
+        );
+        return;
+      }
+      await resumeTransfer(taskId);
+      await refreshTransfers();
+    },
+    [demoMode, refreshTransfers, setTransfers]
+  );
+
+  const retryTransferAction = useCallback(
+    async (taskId: string) => {
+      if (demoMode) {
+        setTransfers(
+          transfersRef.current.map((t) =>
+            t.id === taskId
+              ? { ...t, state: "queued", errorMessage: null }
+              : t
+          )
+        );
+        return;
+      }
+      await retryTransfer(taskId);
+      await refreshTransfers();
+    },
+    [demoMode, refreshTransfers, setTransfers]
+  );
+
+  const cancelTransferAction = useCallback(
+    async (taskId: string) => {
+      if (demoMode) {
+        setTransfers(
+          transfersRef.current.map((t) =>
+            t.id === taskId ? { ...t, state: "cancelled" } : t
+          )
+        );
+        return;
+      }
+      await cancelTransfer(taskId);
+      await refreshTransfers();
+    },
+    [demoMode, refreshTransfers, setTransfers]
+  );
+
+  const pauseAllTransfersAction = useCallback(async () => {
+    if (demoMode) {
+      setTransfers(
+        transfersRef.current.map((t) =>
+          t.state === "queued" ||
+          t.state === "staging" ||
+          t.state === "uploading"
+            ? { ...t, state: "paused" }
+            : t
+        )
+      );
+      return;
+    }
+    await pauseAllTransfers();
+    await refreshTransfers();
+  }, [demoMode, refreshTransfers, setTransfers]);
+
+  const resumeAllTransfersAction = useCallback(async () => {
+    if (demoMode) {
+      setTransfers(
+        transfersRef.current.map((t) =>
+          t.state === "paused" ? { ...t, state: "uploading" } : t
+        )
+      );
+      setRecoveryBannerDismissed(true);
+      setModals((prev) => ({ ...prev, queueOpen: true }));
+      return;
+    }
+    await resumeAllTransfers();
+    await refreshTransfers();
+    setRecoveryBannerDismissed(true);
+  }, [demoMode, refreshTransfers, setTransfers]);
+
+  const clearCompletedTransfersAction = useCallback(async () => {
+    if (demoMode) {
+      const before = transfersRef.current.length;
+      const next = transfersRef.current.filter(
+        (t) =>
+          t.state !== "completed" &&
+          t.state !== "skipped" &&
+          t.state !== "cancelled"
+      );
+      setTransfers(next);
+      return before - next.length;
+    }
+    const removed = await clearCompletedTransfers();
+    await refreshTransfers();
+    return removed;
+  }, [demoMode, refreshTransfers, setTransfers]);
 
   const value = useMemo<AppStoreContextValue>(
     () => ({
@@ -691,9 +1440,14 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       sortBy,
       destinations,
       activeDestinationId,
+      activeDestination,
+      selectedBytes,
       authStatus,
       transfers,
       transferSpeeds,
+      uploading,
+      uploadError,
+      recoveryBannerDismissed,
       settings,
       toolStatus,
       stagingFreeBytes,
@@ -726,6 +1480,23 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       setAuthStatus,
       setSettings,
       setTransfers,
+      importOAuthClientJsonAction,
+      saveOAuthClientManualAction,
+      startGoogleSignInAction,
+      signOutGoogleAction,
+      resetOAuthConfigAction,
+      saveSettingsAction,
+      toggleSkipDuplicatesAction,
+      startUploadAction,
+      clearUploadError,
+      dismissRecoveryBanner,
+      pauseTransferAction,
+      resumeTransferAction,
+      retryTransferAction,
+      cancelTransferAction,
+      pauseAllTransfersAction,
+      resumeAllTransfersAction,
+      clearCompletedTransfersAction,
       refreshAuthStatus,
       refreshDestinations,
       refreshTransfers,
@@ -750,9 +1521,14 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       sortBy,
       destinations,
       activeDestinationId,
+      activeDestination,
+      selectedBytes,
       authStatus,
       transfers,
       transferSpeeds,
+      uploading,
+      uploadError,
+      recoveryBannerDismissed,
       settings,
       toolStatus,
       stagingFreeBytes,
@@ -775,13 +1551,30 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       setOAuthOpen,
       setSettingsOpen,
       setQueueOpen,
+      setTransfers,
+      importOAuthClientJsonAction,
+      saveOAuthClientManualAction,
+      startGoogleSignInAction,
+      signOutGoogleAction,
+      resetOAuthConfigAction,
+      saveSettingsAction,
+      toggleSkipDuplicatesAction,
+      startUploadAction,
+      clearUploadError,
+      dismissRecoveryBanner,
+      pauseTransferAction,
+      resumeTransferAction,
+      retryTransferAction,
+      cancelTransferAction,
+      pauseAllTransfersAction,
+      resumeAllTransfersAction,
+      clearCompletedTransfersAction,
       refreshAuthStatus,
       refreshDestinations,
       refreshTransfers,
       refreshSettings,
       refreshStagingFreeBytes,
       refreshToolStatus,
-      setTransfers,
     ]
   );
 
