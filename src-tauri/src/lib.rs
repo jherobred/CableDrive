@@ -128,7 +128,27 @@ pub fn thumb_url(relative_path: &str) -> String {
     }
 }
 
+const ALLOWED_THUMB_ORIGINS: &[&str] = &[
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "tauri://localhost",
+    "http://localhost:1420",
+];
+const DEFAULT_THUMB_ORIGIN: &str = "http://tauri.localhost";
+
+fn resolve_thumb_allow_origin(request_origin: Option<&str>) -> &'static str {
+    match request_origin.map(str::trim) {
+        Some(origin) => ALLOWED_THUMB_ORIGINS
+            .iter()
+            .copied()
+            .find(|allowed| origin.eq_ignore_ascii_case(allowed))
+            .unwrap_or(DEFAULT_THUMB_ORIGIN),
+        None => DEFAULT_THUMB_ORIGIN,
+    }
+}
+
 fn build_thumb_response(
+    allow_origin: &str,
     status: StatusCode,
     content_type: Option<&str>,
     cache_control: Option<&str>,
@@ -136,7 +156,8 @@ fn build_thumb_response(
 ) -> Response<Vec<u8>> {
     let mut builder = Response::builder()
         .status(status)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin)
+        .header(header::VARY, "Origin");
     if let Some(ct) = content_type {
         builder = builder.header(header::CONTENT_TYPE, ct);
     }
@@ -152,25 +173,44 @@ fn handle_thumb_protocol<R: tauri::Runtime>(
     ctx: tauri::UriSchemeContext<'_, R>,
     request: Request<Vec<u8>>,
 ) -> Response<Vec<u8>> {
+    let allow_origin = resolve_thumb_allow_origin(
+        request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok()),
+    );
+
     if request.method() == Method::OPTIONS {
-        return build_thumb_response(StatusCode::NO_CONTENT, None, None, Vec::new());
+        return build_thumb_response(allow_origin, StatusCode::NO_CONTENT, None, None, Vec::new());
     }
     if request.method() != Method::GET && request.method() != Method::HEAD {
-        return build_thumb_response(StatusCode::METHOD_NOT_ALLOWED, None, None, Vec::new());
+        return build_thumb_response(
+            allow_origin,
+            StatusCode::METHOD_NOT_ALLOWED,
+            None,
+            None,
+            Vec::new(),
+        );
     }
 
     if let Some(host) = request.uri().host() {
         if !host.eq_ignore_ascii_case("localhost") && !host.eq_ignore_ascii_case("thumb.localhost") {
-            return build_thumb_response(StatusCode::BAD_REQUEST, None, None, Vec::new());
+            return build_thumb_response(
+                allow_origin,
+                StatusCode::BAD_REQUEST,
+                None,
+                None,
+                Vec::new(),
+            );
         }
     }
 
     let Some(target) = parse_thumb_protocol_path(request.uri().path()) else {
-        return build_thumb_response(StatusCode::BAD_REQUEST, None, None, Vec::new());
+        return build_thumb_response(allow_origin, StatusCode::BAD_REQUEST, None, None, Vec::new());
     };
 
     let Some(state) = ctx.app_handle().try_state::<AppState>() else {
-        return build_thumb_response(StatusCode::NOT_FOUND, None, None, Vec::new());
+        return build_thumb_response(allow_origin, StatusCode::NOT_FOUND, None, None, Vec::new());
     };
 
     let cache_dir = state.thumb_engine.cache_dir();
@@ -190,13 +230,14 @@ fn handle_thumb_protocol<R: tauri::Runtime>(
                 bytes
             };
             build_thumb_response(
+                allow_origin,
                 StatusCode::OK,
                 Some(content_type),
                 Some("public, max-age=31536000"),
                 body,
             )
         }
-        Err(_) => build_thumb_response(StatusCode::NOT_FOUND, None, None, Vec::new()),
+        Err(_) => build_thumb_response(allow_origin, StatusCode::NOT_FOUND, None, None, Vec::new()),
     }
 }
 
@@ -403,6 +444,49 @@ mod tests {
         assert_eq!(
             parse_thumb_protocol_path(&format!("/preview/{valid_hex}%2e.png")),
             None
+        );
+    }
+
+    #[test]
+    fn test_resolve_thumb_allow_origin_enforces_allowlist() {
+        assert_eq!(
+            resolve_thumb_allow_origin(Some("http://tauri.localhost")),
+            "http://tauri.localhost"
+        );
+        assert_eq!(
+            resolve_thumb_allow_origin(Some("https://tauri.localhost")),
+            "https://tauri.localhost"
+        );
+        assert_eq!(
+            resolve_thumb_allow_origin(Some("tauri://localhost")),
+            "tauri://localhost"
+        );
+        assert_eq!(
+            resolve_thumb_allow_origin(Some("http://localhost:1420")),
+            "http://localhost:1420"
+        );
+        assert_eq!(
+            resolve_thumb_allow_origin(Some("https://evil.example")),
+            "http://tauri.localhost"
+        );
+        assert_eq!(
+            resolve_thumb_allow_origin(Some("http://tauri.localhost.evil.com")),
+            "http://tauri.localhost"
+        );
+        assert_eq!(resolve_thumb_allow_origin(None), "http://tauri.localhost");
+
+        let resp = build_thumb_response(
+            resolve_thumb_allow_origin(Some("https://evil.example")),
+            StatusCode::OK,
+            Some("image/jpeg"),
+            None,
+            Vec::new(),
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://tauri.localhost")
         );
     }
 }

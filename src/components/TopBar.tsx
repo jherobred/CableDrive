@@ -168,7 +168,7 @@ export function TopBar({
           aria-label="Settings"
           title="Settings"
           onClick={onOpenSettings}
-          className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#262B36] bg-[#1C2028] text-[#9AA3B2] transition-colors hover:border-[#3B82F6] hover:text-[#F3F5F8]"
+          className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#262B36] bg-[#1C2028] text-[var(--text-primary)] transition-colors hover:border-[#3B82F6]"
         >
           <SettingsIcon className="h-4 w-4" />
         </button>

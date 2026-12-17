@@ -23,6 +23,7 @@ const GOOGLE_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo
 const SETTING_CLIENT_ID: &str = "oauth_client_id";
 const SETTING_CLIENT_SECRET_ENC: &str = "oauth_client_secret_enc";
 const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+const OAUTH_SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct OAuthClientConfig {
@@ -341,6 +342,32 @@ pub async fn refresh_access_token(
     Ok(tokens.access_token)
 }
 
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Result<Vec<u8>, std::io::Error> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16_384 {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
+async fn send_bad_request_and_close(stream: &mut tokio::net::TcpStream) {
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        let _ = stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        let _ = stream.shutdown().await;
+    })
+    .await;
+}
+
 async fn await_oauth_callback(
     listener: &TcpListener,
     expected_state: &str,
@@ -351,27 +378,30 @@ async fn await_oauth_callback(
             .await
             .map_err(|e| format!("failed to accept OAuth callback connection: {e}"))?;
 
-        let mut buf = Vec::with_capacity(4096);
-        let mut chunk = [0u8; 2048];
-        loop {
-            let n = stream
-                .read(&mut chunk)
-                .await
-                .map_err(|e| format!("failed to read OAuth callback request: {e}"))?;
-            if n == 0 {
-                break;
+        let buf = match tokio::time::timeout(OAUTH_SOCKET_READ_TIMEOUT, read_http_request(&mut stream))
+            .await
+        {
+            Ok(Ok(bytes)) if !bytes.is_empty() => bytes,
+            _ => {
+                send_bad_request_and_close(&mut stream).await;
+                continue;
             }
-            buf.extend_from_slice(&chunk[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16_384 {
-                break;
-            }
-        }
+        };
 
         let req_text = String::from_utf8_lossy(&buf);
         let first_line = req_text.lines().next().unwrap_or("");
-        let target = first_line.split_whitespace().nth(1).unwrap_or("/");
-        let parsed_url = Url::parse(&format!("http://127.0.0.1{target}"))
-            .map_err(|_| "Malformed OAuth callback request.".to_string())?;
+        let Some(target) = first_line.split_whitespace().nth(1) else {
+            send_bad_request_and_close(&mut stream).await;
+            continue;
+        };
+        if !target.starts_with('/') {
+            send_bad_request_and_close(&mut stream).await;
+            continue;
+        }
+        let Ok(parsed_url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+            send_bad_request_and_close(&mut stream).await;
+            continue;
+        };
 
         if parsed_url.path() != "/callback" {
             let _ = stream
@@ -630,5 +660,106 @@ mod tests {
 
         clear_client_config(&db).expect("clear client config");
         assert_eq!(load_client_config(&db).expect("load cleared"), None);
+    }
+
+    #[tokio::test]
+    async fn test_await_oauth_callback_survives_idle_and_malformed_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let addr = format!("127.0.0.1:{port}");
+
+        let server_task = tokio::spawn(async move {
+            await_oauth_callback(&listener, "expected-state-123").await
+        });
+
+        // 1. Idle socket that sends nothing and exceeds the 5s per-socket read timeout.
+        let mut idle_stream = tokio::net::TcpStream::connect(&addr)
+            .await
+            .expect("connect idle socket");
+        let mut idle_resp = String::new();
+        idle_stream
+            .read_to_string(&mut idle_resp)
+            .await
+            .expect("read timeout response");
+        assert!(
+            idle_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 Bad Request for idle socket, got: {idle_resp:?}"
+        );
+
+        // 2. Empty socket that closes write side immediately without sending bytes.
+        let mut empty_stream = tokio::net::TcpStream::connect(&addr)
+            .await
+            .expect("connect empty socket");
+        empty_stream.shutdown().await.expect("shutdown empty socket");
+        let mut empty_resp = String::new();
+        let _ = empty_stream.read_to_string(&mut empty_resp).await;
+        assert!(
+            empty_resp.is_empty() || empty_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "unexpected response for empty socket: {empty_resp:?}"
+        );
+
+        // 3. Malformed HTTP request line without target.
+        let mut malformed_stream = tokio::net::TcpStream::connect(&addr)
+            .await
+            .expect("connect malformed socket");
+        malformed_stream
+            .write_all(b"GARBAGE\r\n\r\n")
+            .await
+            .expect("write malformed request");
+        let mut malformed_resp = String::new();
+        malformed_stream
+            .read_to_string(&mut malformed_resp)
+            .await
+            .expect("read malformed response");
+        assert!(
+            malformed_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 Bad Request for malformed request, got: {malformed_resp:?}"
+        );
+
+        // 4. Malformed URL target that fails origin-form / Url::parse validation.
+        let mut bad_url_stream = tokio::net::TcpStream::connect(&addr)
+            .await
+            .expect("connect bad url socket");
+        bad_url_stream
+            .write_all(b"GET http://[::1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .expect("write bad url request");
+        let mut bad_url_resp = String::new();
+        bad_url_stream
+            .read_to_string(&mut bad_url_resp)
+            .await
+            .expect("read bad url response");
+        assert!(
+            bad_url_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 Bad Request for bad url, got: {bad_url_resp:?}"
+        );
+
+        // 5. Valid OAuth callback still succeeds on the same listener.
+        let mut valid_stream = tokio::net::TcpStream::connect(&addr)
+            .await
+            .expect("connect valid socket");
+        valid_stream
+            .write_all(
+                b"GET /callback?code=auth-code-ok&state=expected-state-123 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            .await
+            .expect("write valid callback");
+        let mut valid_resp = String::new();
+        valid_stream
+            .read_to_string(&mut valid_resp)
+            .await
+            .expect("read valid callback response");
+        assert!(
+            valid_resp.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK for valid callback, got: {valid_resp:?}"
+        );
+
+        let code = server_task
+            .await
+            .expect("join server task")
+            .expect("valid callback code");
+        assert_eq!(code, "auth-code-ok");
     }
 }

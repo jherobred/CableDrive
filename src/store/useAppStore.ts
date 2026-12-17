@@ -186,7 +186,7 @@ function isBrowserDemoMode(): boolean {
 }
 
 function makeDemoThumb(title: string, accentRgb: string): string {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320"><rect width="320" height="320" fill="rgb(20,23,29)"/><rect x="18" y="18" width="284" height="284" rx="10" fill="rgb(28,32,40)" stroke="rgb(38,43,54)" stroke-width="2"/><circle cx="105" cy="112" r="28" fill="${accentRgb}" opacity="0.85"/><path d="M40 248 L122 162 L182 214 L224 176 L280 248 Z" fill="${accentRgb}" opacity="0.55"/><text x="32" y="280" fill="rgb(243,245,248)" font-family="sans-serif" font-size="16">${title}</text></svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320"><rect width="320" height="320" fill="rgb(20,23,29)"/><rect x="18" y="18" width="284" height="284" rx="10" fill="rgb(28,32,40)" stroke="rgb(38,43,54)" stroke-width="2"/><circle cx="105" cy="156" r="22" fill="${accentRgb}" opacity="0.85"/><path d="M40 248 L122 162 L182 214 L224 176 L280 248 Z" fill="${accentRgb}" opacity="0.55"/><text x="160" y="110" text-anchor="middle" fill="rgb(243,245,248)" font-family="sans-serif" font-size="16" font-weight="600">${title}</text></svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 

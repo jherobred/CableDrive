@@ -408,22 +408,22 @@ export function OAuthSetupModal({
                   <p className="mt-2 text-xs text-[var(--text-secondary)]">
                     Drop your downloaded JSON file here, or choose it from disk.
                   </p>
-                  <label
-                    htmlFor="oauth-client-json-input"
-                    className="mt-3 inline-flex items-center rounded-md bg-[var(--accent-hover)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[color-mix(in_srgb,var(--accent-hover)_85%,var(--bg-canvas))]"
-                  >
-                    {busyAction === "import"
-                      ? "Importing..."
-                      : "Browse client_secret.json"}
-                  </label>
                   <input
                     id="oauth-client-json-input"
                     type="file"
                     accept=".json,application/json"
                     disabled={isBusy}
                     onChange={handleFileInputChange}
-                    className="sr-only"
+                    className="peer sr-only"
                   />
+                  <label
+                    htmlFor="oauth-client-json-input"
+                    className="mt-3 inline-flex cursor-pointer items-center rounded-md bg-[var(--accent-hover)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[color-mix(in_srgb,var(--accent-hover)_85%,var(--bg-canvas))] peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[var(--accent)]"
+                  >
+                    {busyAction === "import"
+                      ? "Importing..."
+                      : "Browse client_secret.json"}
+                  </label>
                 </div>
 
                 <div className="mt-3 border-t border-[var(--border-subtle)] pt-3">

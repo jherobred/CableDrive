@@ -554,6 +554,26 @@ fn is_supported_wpd_device_type(device_type: u32) -> bool {
         || device_type == WPD_DEVICE_TYPE_VIDEO.0 as u32
 }
 
+fn is_excluded_wpd_pnp_id(pnp_id: &str) -> bool {
+    let lower_pnp = pnp_id.to_ascii_lowercase();
+    lower_pnp.contains("wpdbusenum")
+        || lower_pnp.contains("usbstor")
+        || lower_pnp.contains("storage#volume")
+}
+
+fn is_android_or_mtp_wpd_device(pnp_id: &str, dev_type: u32, protocol: &str) -> bool {
+    if is_excluded_wpd_pnp_id(pnp_id) {
+        return false;
+    }
+
+    let lower_pnp = pnp_id.to_ascii_lowercase();
+    let upper_proto = protocol.to_ascii_uppercase();
+    is_supported_wpd_device_type(dev_type)
+        || upper_proto.contains("MTP")
+        || upper_proto.contains("PTP")
+        || lower_pnp.starts_with("\\\\?\\usb#")
+}
+
 fn find_storage_roots(
     content: &IPortableDeviceContent,
     properties: &IPortableDeviceProperties,
@@ -617,6 +637,10 @@ fn sta_list_devices() -> Result<Vec<DeviceInfo>, String> {
 
     let mut devices = Vec::new();
     for pnp_id in pnp_ids {
+        if is_excluded_wpd_pnp_id(&pnp_id) {
+            continue;
+        }
+
         let pnp_wide = to_wide(&pnp_id);
         let friendly = query_manager_string(|buf, len| unsafe {
             manager.GetDeviceFriendlyName(PCWSTR(pnp_wide.as_ptr()), buf, len)
@@ -645,6 +669,10 @@ fn sta_list_devices() -> Result<Vec<DeviceInfo>, String> {
             .and_then(|v| get_string_prop(v, &WPD_DEVICE_PROTOCOL))
             .unwrap_or_default();
 
+        if !is_android_or_mtp_wpd_device(&pnp_id, dev_type, &protocol) {
+            continue;
+        }
+
         let has_storage = enum_child_object_ids(&content, "DEVICE")
             .unwrap_or_default()
             .into_iter()
@@ -655,16 +683,6 @@ fn sta_list_devices() -> Result<Vec<DeviceInfo>, String> {
                     .and_then(|v| get_guid_prop(&v, &WPD_FUNCTIONAL_OBJECT_CATEGORY))
                     == Some(WPD_FUNCTIONAL_CATEGORY_STORAGE)
             });
-
-        let is_mtp_or_phone = has_storage
-            || is_supported_wpd_device_type(dev_type)
-            || protocol.to_ascii_uppercase().contains("MTP")
-            || protocol.to_ascii_uppercase().contains("PTP")
-            || pnp_id.to_ascii_lowercase().starts_with("\\\\?\\usb#");
-
-        if !is_mtp_or_phone {
-            continue;
-        }
 
         let prop_model = dev_vals
             .as_ref()
@@ -1024,6 +1042,7 @@ fn sta_extract_thumbnail(pnp_id: &str, object_id: &str) -> Result<Option<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Devices::PortableDevices::WPD_DEVICE_TYPE_GENERIC;
 
     #[test]
     fn test_wpd_pnp_serial_and_date_helpers() {
@@ -1049,6 +1068,61 @@ mod tests {
             parse_wpd_date_string("2026/12/18:01:02:03"),
             Some(1_797_555_723)
         );
+    }
+
+    #[test]
+    fn test_is_android_or_mtp_wpd_device_excludes_storage_volumes() {
+        let generic = WPD_DEVICE_TYPE_GENERIC.0 as u32;
+        let phone = WPD_DEVICE_TYPE_PHONE.0 as u32;
+
+        // Non-phone Windows WpdFs flash drives and SD card volumes must be rejected.
+        assert!(!is_android_or_mtp_wpd_device(
+            "\\\\?\\wpdbusenum#umb#2&37c186b&0&STORAGE#VOLUME#_??_USBSTOR#DISK&VEN_SANDISK",
+            generic,
+            "",
+        ));
+        assert!(!is_android_or_mtp_wpd_device(
+            "\\\\?\\wpdbusenumroot#umb#2&37c186b&0&STORAGE#VOLUME#",
+            phone,
+            "MTP: 1.00",
+        ));
+        assert!(!is_android_or_mtp_wpd_device(
+            "\\\\?\\usbstor#disk&ven_generic&prod_flash_disk#12345#{6ac27878-a6fa-4155-ba85-f98f491d4f33}",
+            generic,
+            "",
+        ));
+        assert!(!is_android_or_mtp_wpd_device(
+            "\\\\?\\swd#storage#volume#{guid}",
+            generic,
+            "",
+        ));
+        assert!(!is_android_or_mtp_wpd_device(
+            "\\\\?\\acpi#pnp0a08#0",
+            generic,
+            "",
+        ));
+
+        // Actual Android MTP / PTP / phone devices must be accepted.
+        assert!(is_android_or_mtp_wpd_device(
+            "\\\\?\\usb#vid_18d1&pid_4ee1#3A141FDH200123#{6ac27878-a6fa-4155-ba85-f98f491d4f33}",
+            generic,
+            "",
+        ));
+        assert!(is_android_or_mtp_wpd_device(
+            "\\\\?\\swd#wpd#android-device",
+            generic,
+            "MTP: 1.00",
+        ));
+        assert!(is_android_or_mtp_wpd_device(
+            "\\\\?\\swd#wpd#camera-device",
+            generic,
+            "PTP/1.1",
+        ));
+        assert!(is_android_or_mtp_wpd_device(
+            "\\\\?\\swd#wpd#phone-device",
+            phone,
+            "",
+        ));
     }
 
     #[tokio::test]

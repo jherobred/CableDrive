@@ -8,7 +8,7 @@
 
 **Tech Stack:** Tauri 2, Rust (`tokio`, `reqwest`, `rusqlite`, `windows`, `image`, `sha2`, `base64`, `url`), React 19, TypeScript, Vite, Tailwind CSS v4, `@tanstack/react-virtual`, Vitest + React Testing Library.
 
-**Spec:** `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\docs\superpowers\specs\2026-12-18-cabledrive-design.md`
+**Spec:** `docs/superpowers/specs/2026-12-18-cabledrive-design.md`
 
 ## Global Constraints
 
@@ -74,25 +74,25 @@
 ### Task 1: Project Scaffold, Dependencies, Shared Models & Design Tokens
 
 **Files:**
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\.gitignore`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\package.json`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\tsconfig.json`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\vite.config.ts`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\vitest.config.ts`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\index.html`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\src\styles\tokens.css`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\src\styles\global.css`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\src\types\cabledrive.ts`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\src\main.tsx`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\src\App.tsx`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\src-tauri\Cargo.toml`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\src-tauri\tauri.conf.json`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\src-tauri\build.rs`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\src-tauri\capabilities\default.json`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\src-tauri\icons\*` (app icon PNG/ICO generated cleanly)
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\src-tauri\src\main.rs`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\src-tauri\src\lib.rs`
-- Create: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive\src-tauri\src\models.rs`
+- Create: `.gitignore`
+- Create: `package.json`
+- Create: `tsconfig.json`
+- Create: `vite.config.ts`
+- Create: `vitest.config.ts`
+- Create: `index.html`
+- Create: `src/styles/tokens.css`
+- Create: `src/styles/global.css`
+- Create: `src/types/cabledrive.ts`
+- Create: `src/main.tsx`
+- Create: `src/App.tsx`
+- Create: `src-tauri/Cargo.toml`
+- Create: `src-tauri/tauri.conf.json`
+- Create: `src-tauri/build.rs`
+- Create: `src-tauri/capabilities/default.json`
+- Create: `src-tauri/icons/*` (app icon PNG/ICO generated cleanly)
+- Create: `src-tauri/src/main.rs`
+- Create: `src-tauri/src/lib.rs`
+- Create: `src-tauri/src/models.rs`
 
 **Interfaces:**
 - Produces (Rust `models.rs` & TS `src/types/cabledrive.ts` camelCase JSON):
@@ -109,7 +109,7 @@
   - `AppSettings { adb_path, ffmpeg_path, staging_dir, max_concurrency, skip_duplicates }`
 
 - [ ] **Step 1: Initialize git repository and create package.json, Vite/Vitest/TS configs, and Cargo.toml**
-  - Initialize `git init` in `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive` with `.gitignore` excluding `node_modules/`, `dist/`, `src-tauri/target/`, `*.db`, `*.dpapi`, `client_secret*.json`.
+  - Initialize `git init` in the repository root (`./`) with `.gitignore` excluding `node_modules/`, `dist/`, `src-tauri/target/`, `*.db`, `*.dpapi`, `client_secret*.json`.
   - Configure `package.json` with React 19, `@tauri-apps/api`, `@tauri-apps/plugin-dialog`, `@tauri-apps/plugin-opener`, `@tauri-apps/plugin-notification`, `@tanstack/react-virtual`, `tailwindcss` v4 + `@tailwindcss/vite`, `lucide-react`? Wait: check antislop R-04—use custom crisp geometric SVG icons (or minimal purposeful SVGs in `src/components/Icons.tsx`) tailored to USB/Drive/video media instead of generic stock Lucide sets!
   - Configure `Cargo.toml` with Tauri 2 (`tray-icon`, `protocol-asset`), `tauri-plugin-single-instance`, `tauri-plugin-dialog`, `tauri-plugin-opener`, `tauri-plugin-notification`, `tokio` (full), `reqwest` (rustls-tls, json, stream), `rusqlite` (bundled), `serde`, `serde_json`, `sha2`, `hex`, `base64`, `url`, `rand`, `chrono`, `thiserror`, `image`, `uuid`, and `windows` (`Win32_Security_Cryptography`, `Win32_Devices_PortableDevices`, `Win32_System_Com`, `Win32_System_Com_StructuredStorage`, `Win32_Storage_FileSystem`, `Win32_Foundation`).
 

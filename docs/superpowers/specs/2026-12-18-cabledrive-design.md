@@ -2,7 +2,7 @@
 
 Date: 2026-12-18
 Status: Draft (Pending Approval)
-Location: `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive`
+Location: `./`
 
 ## 1. Intent and Why
 
@@ -255,7 +255,7 @@ All app state lives in `%LOCALAPPDATA%\CableDrive\`:
 - v1 runtime target: Personal Windows PC using installed `adb.exe` and `ffmpeg.exe` (auto-detected + configurable in Settings).
 
 ### Proposed Defaults (Builder Calls, Easy to Adjust)
-- Project name and folder: `CableDrive` at `C:\Users\J30N\.gemini\antigravity\scratch\CableDrive`.
+- Project name and folder: `CableDrive` (`./`).
 - Media indexing: Android MediaStore primary in ADB mode (covers internal + external microSD and gives real duration/resolution/date taken) with filesystem `find` fallback; MTP scans all storage roots across `DCIM`, `Pictures`, `Movies`, and `Download`.
 - Staging model: Just-in-time per-slot `pull -> upload -> delete` with serialized USB pull lock; ADB streams directly on tight disk space while MTP fails fast with a clear staging-space error.
 - Upload chunk size: `8 MiB` standard, `16 MiB` for files >= `500 MiB`.

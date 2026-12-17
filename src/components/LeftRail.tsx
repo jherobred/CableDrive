@@ -377,7 +377,7 @@ export function LeftRail({
                   }
                 }}
                 onPaste={handlePaste}
-                placeholder="Paste Google Drive folder link..."
+                placeholder="Paste Drive folder link..."
                 className="min-w-0 flex-1 rounded-md border border-[#262B36] bg-[#0D0F12] px-2.5 py-1.5 text-xs text-[#F3F5F8] placeholder:text-[#9AA3B2]"
               />
               <button

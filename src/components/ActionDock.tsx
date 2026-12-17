@@ -118,7 +118,7 @@ export function ActionDock({
               id="action-dock-destination"
               value={activeDestinationId ?? ""}
               onChange={(e) => onSelectDestination(e.target.value)}
-              className="h-8 max-w-[220px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 text-xs font-medium text-[var(--text-primary)]"
+              className="h-9 max-w-[220px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-0 text-xs font-medium leading-normal text-[var(--text-primary)]"
             >
               {!activeDestinationId && (
                 <option value="">Select a folder...</option>

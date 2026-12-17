@@ -638,7 +638,7 @@ export function MediaGallery({
               id="media-sort-select"
               value={sortBy}
               onChange={(e) => onSortByChange(e.target.value as MediaSortBy)}
-              className="h-8 rounded-md border border-[#262B36] bg-[#0D0F12] px-2.5 text-xs text-[#F3F5F8]"
+              className="h-8 rounded-md border border-[#262B36] bg-[#0D0F12] px-2.5 py-0 text-xs leading-normal text-[#F3F5F8]"
             >
               <option value="newest">Newest</option>
               <option value="largest">Largest</option>
