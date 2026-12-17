@@ -763,7 +763,7 @@ where
                     serial,
                     &mut items,
                     &mut on_progress,
-                )?;
+                );
             }
         }
     }
@@ -788,15 +788,17 @@ fn traverse_wpd_folder<F>(
     serial: &str,
     items: &mut Vec<MediaItem>,
     on_progress: &mut F,
-) -> Result<(), String>
-where
+) where
     F: FnMut(usize, &str),
 {
     if is_excluded_media_path(logical_dir) {
-        return Ok(());
+        return;
     }
 
-    let child_ids = enum_child_object_ids(content, folder_id)?;
+    // Skip unreadable or virtual subfolders without aborting sibling folders.
+    let Ok(child_ids) = enum_child_object_ids(content, folder_id) else {
+        return;
+    };
     for object_id in child_ids {
         let obj_wide = to_wide(&object_id);
         let Ok(vals) = (unsafe { properties.GetValues(PCWSTR(obj_wide.as_ptr()), item_keys) })
@@ -826,7 +828,7 @@ where
                     serial,
                     items,
                     on_progress,
-                )?;
+                );
             }
             continue;
         }
@@ -878,8 +880,6 @@ where
             on_progress(items.len(), folder_name);
         }
     }
-
-    Ok(())
 }
 
 fn open_wpd_resource_stream(

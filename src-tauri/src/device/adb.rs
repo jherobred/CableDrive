@@ -634,7 +634,7 @@ pub async fn open_adb_file_stream(
         .arg(quoted_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to spawn adb exec-out stream for {device_path}: {e}"))
 }

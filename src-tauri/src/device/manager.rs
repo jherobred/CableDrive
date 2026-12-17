@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::RwLock;
@@ -56,9 +57,57 @@ pub fn deduplicate_devices(adb: Vec<DeviceInfo>, mtp: Vec<DeviceInfo>) -> Vec<De
     combined
 }
 
+struct KillOnDropChild(Child);
+
+impl Drop for KillOnDropChild {
+    fn drop(&mut self) {
+        if let Ok(None) = self.0.try_wait() {
+            let _ = self.0.start_kill();
+        }
+    }
+}
+
+type ChildWaitFuture =
+    Pin<Box<dyn Future<Output = std::io::Result<std::process::ExitStatus>> + Send>>;
+
 struct AdbChildStream {
-    child: Child,
+    child: Option<KillOnDropChild>,
     stdout: ChildStdout,
+    wait_fut: Option<ChildWaitFuture>,
+    eof_result: Option<Result<(), String>>,
+}
+
+impl AdbChildStream {
+    fn new(child: Child, stdout: ChildStdout) -> Self {
+        Self {
+            child: Some(KillOnDropChild(child)),
+            stdout,
+            wait_fut: None,
+            eof_result: None,
+        }
+    }
+
+    fn finish_with_status(
+        &mut self,
+        res: std::io::Result<std::process::ExitStatus>,
+    ) -> Poll<std::io::Result<()>> {
+        match res {
+            Ok(status) if status.success() => {
+                self.eof_result = Some(Ok(()));
+                Poll::Ready(Ok(()))
+            }
+            Ok(status) => {
+                let msg = format!("adb exec-out stream exited with status {status}");
+                self.eof_result = Some(Err(msg.clone()));
+                Poll::Ready(Err(std::io::Error::other(msg)))
+            }
+            Err(err) => {
+                let msg = format!("failed to check adb stream exit status: {err}");
+                self.eof_result = Some(Err(msg));
+                Poll::Ready(Err(err))
+            }
+        }
+    }
 }
 
 impl AsyncRead for AdbChildStream {
@@ -67,15 +116,50 @@ impl AsyncRead for AdbChildStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stdout).poll_read(cx, buf)
-    }
-}
-
-impl Drop for AdbChildStream {
-    fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.start_kill();
+        if let Some(ref cached) = self.eof_result {
+            return match cached {
+                Ok(()) => Poll::Ready(Ok(())),
+                Err(msg) => Poll::Ready(Err(std::io::Error::other(msg.clone()))),
+            };
         }
+
+        if self.wait_fut.is_none() {
+            let before = buf.filled().len();
+            match Pin::new(&mut self.stdout).poll_read(cx, buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    if buf.filled().len() > before || buf.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+
+            if let Some(mut guard) = self.child.take() {
+                match guard.0.try_wait() {
+                    Ok(Some(status)) => return self.finish_with_status(Ok(status)),
+                    Ok(None) => {
+                        self.wait_fut = Some(Box::pin(async move { guard.0.wait().await }));
+                    }
+                    Err(e) => return self.finish_with_status(Err(e)),
+                }
+            } else {
+                self.eof_result = Some(Ok(()));
+                return Poll::Ready(Ok(()));
+            }
+        }
+
+        if let Some(fut) = self.wait_fut.as_mut() {
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(res) => {
+                    self.wait_fut = None;
+                    return self.finish_with_status(res);
+                }
+            }
+        }
+
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -287,7 +371,7 @@ impl DeviceManager {
             .stdout
             .take()
             .ok_or_else(|| "adb exec-out child missing piped stdout".to_string())?;
-        Ok(Box::new(AdbChildStream { child, stdout }))
+        Ok(Box::new(AdbChildStream::new(child, stdout)))
     }
 
     pub async fn extract_thumbnail_bytes(
@@ -380,5 +464,51 @@ mod tests {
         let deduped = deduplicate_devices(adb, mtp);
         assert_eq!(deduped.len(), 1);
         assert_eq!(deduped[0].id, "adb:SER_ADB");
+    }
+
+    #[cfg(windows)]
+    fn spawn_cmd_stream(script: &str) -> AdbChildStream {
+        use std::process::Stdio;
+        let mut cmd = tokio::process::Command::new("cmd.exe");
+        cmd.creation_flags(0x0800_0000);
+        let mut child = cmd
+            .args(["/C", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd.exe");
+        let stdout = child.stdout.take().expect("piped stdout");
+        AdbChildStream::new(child, stdout)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_adb_child_stream_propagates_nonzero_exit_as_error() {
+        use tokio::io::AsyncReadExt;
+
+        let mut stream = spawn_cmd_stream("echo partial_data & exit /b 2");
+        let mut buf = Vec::new();
+        let res = stream.read_to_end(&mut buf).await;
+        assert!(res.is_err(), "non-zero child exit must fail stream read");
+        assert!(
+            String::from_utf8_lossy(&buf).contains("partial_data"),
+            "stdout bytes prior to failure should still be read"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_adb_child_stream_returns_clean_eof_on_zero_exit() {
+        use tokio::io::AsyncReadExt;
+
+        let mut stream = spawn_cmd_stream("echo stream_ok");
+        let mut buf = Vec::new();
+        let read_bytes = stream
+            .read_to_end(&mut buf)
+            .await
+            .expect("zero-exit stream should finish cleanly");
+        assert!(read_bytes > 0);
+        assert!(String::from_utf8_lossy(&buf).contains("stream_ok"));
     }
 }
