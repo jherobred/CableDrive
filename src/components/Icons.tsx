@@ -470,3 +470,28 @@ export function ChevronDownIcon({ className = "h-4 w-4", ...props }: IconProps) 
     </svg>
   );
 }
+
+export function UpdateIcon({ className = "h-4 w-4", ...props }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+      {...props}
+    >
+      <path
+        d="M10 3.5V12.5M10 12.5L6.25 8.75M10 12.5L13.75 8.75"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="square"
+      />
+      <path
+        d="M3.5 13V16.5H16.5V13"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="square"
+      />
+    </svg>
+  );
+}

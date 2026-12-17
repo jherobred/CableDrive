@@ -1,11 +1,13 @@
-import type { AuthStatus, DeviceInfo } from "../types/cabledrive";
-import { CableDriveMark, RefreshIcon, SettingsIcon } from "./Icons";
+import type { AuthStatus, DeviceInfo, UpdateInfo } from "../types/cabledrive";
+import { CableDriveMark, RefreshIcon, SettingsIcon, UpdateIcon } from "./Icons";
 
 export interface TopBarProps {
   devices: DeviceInfo[];
   activeDevice: DeviceInfo | null;
   refreshingDevices: boolean;
   authStatus: AuthStatus;
+  updateInfo?: UpdateInfo | null;
+  onOpenUpdate?: () => void;
   onSelectDevice: (deviceId: string) => void;
   onRefreshDevices: () => void;
   onOpenOAuth: () => void;
@@ -46,6 +48,8 @@ export function TopBar({
   activeDevice,
   refreshingDevices,
   authStatus,
+  updateInfo = null,
+  onOpenUpdate,
   onSelectDevice,
   onRefreshDevices,
   onOpenOAuth,
@@ -144,6 +148,17 @@ export function TopBar({
       </div>
 
       <div className="flex shrink-0 items-center gap-2">
+        {updateInfo?.updateAvailable === true && (
+          <button
+            type="button"
+            onClick={onOpenUpdate}
+            className="bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white font-medium text-xs px-3 h-8 rounded-[var(--radius-sm)] inline-flex items-center gap-1.5 transition-colors shrink-0"
+          >
+            <UpdateIcon className="h-3.5 w-3.5 shrink-0" />
+            <span>Update v{updateInfo.latestVersion}</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onOpenOAuth}

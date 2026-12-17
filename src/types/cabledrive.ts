@@ -122,3 +122,20 @@ export interface ToolStatus {
   ffmpegFound: boolean;
   ffmpegPath: string | null;
 }
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  installerUrl: string | null;
+  installerName: string | null;
+  checksumUrl: string | null;
+  releaseNotes: string | null;
+}
+
+export interface UpdateDownloadProgress {
+  downloadedBytes: number;
+  totalBytes: number | null;
+  status: string;
+}

@@ -173,6 +173,27 @@ pub struct ToolStatus {
     pub ffmpeg_path: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub installer_url: Option<String>,
+    pub installer_name: Option<String>,
+    pub checksum_url: Option<String>,
+    pub release_notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub status: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +320,49 @@ mod tests {
         let decoded_progress: TransferProgressEvent =
             serde_json::from_value(progress_json).expect("deserialize TransferProgressEvent");
         assert_eq!(decoded_progress, progress);
+
+        let update_info = UpdateInfo {
+            current_version: "0.1.0".to_string(),
+            latest_version: "0.2.0".to_string(),
+            update_available: true,
+            release_url: "https://github.com/jherobred/CableDrive/releases/tag/v0.2.0".to_string(),
+            installer_url: Some("https://example.com/CableDrive_0.2.0_x64-setup.exe".to_string()),
+            installer_name: Some("CableDrive_0.2.0_x64-setup.exe".to_string()),
+            checksum_url: Some("https://example.com/SHA256SUMS.txt".to_string()),
+            release_notes: Some("Release notes".to_string()),
+        };
+        let update_json = serde_json::to_value(&update_info).expect("serialize UpdateInfo");
+        let update_obj = update_json.as_object().expect("UpdateInfo JSON object");
+        assert!(update_obj.contains_key("currentVersion"));
+        assert!(update_obj.contains_key("latestVersion"));
+        assert!(update_obj.contains_key("updateAvailable"));
+        assert!(update_obj.contains_key("releaseUrl"));
+        assert!(update_obj.contains_key("installerUrl"));
+        assert!(update_obj.contains_key("installerName"));
+        assert!(update_obj.contains_key("checksumUrl"));
+        assert!(update_obj.contains_key("releaseNotes"));
+        assert_eq!(
+            serde_json::from_value::<UpdateInfo>(update_json).expect("deserialize UpdateInfo"),
+            update_info
+        );
+
+        let dl_progress = UpdateDownloadProgress {
+            downloaded_bytes: 512,
+            total_bytes: Some(1024),
+            status: "downloading".to_string(),
+        };
+        let dl_json =
+            serde_json::to_value(&dl_progress).expect("serialize UpdateDownloadProgress");
+        let dl_obj = dl_json
+            .as_object()
+            .expect("UpdateDownloadProgress JSON object");
+        assert!(dl_obj.contains_key("downloadedBytes"));
+        assert!(dl_obj.contains_key("totalBytes"));
+        assert!(dl_obj.contains_key("status"));
+        assert_eq!(
+            serde_json::from_value::<UpdateDownloadProgress>(dl_json)
+                .expect("deserialize UpdateDownloadProgress"),
+            dl_progress
+        );
     }
 }

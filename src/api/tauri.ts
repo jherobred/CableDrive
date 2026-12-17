@@ -12,6 +12,8 @@ import type {
   ToolStatus,
   TransferProgressEvent,
   TransferTask,
+  UpdateDownloadProgress,
+  UpdateInfo,
 } from "../types/cabledrive";
 
 export const DEFAULT_AUTH_STATUS: AuthStatus = {
@@ -258,6 +260,25 @@ export async function getToolStatus(): Promise<ToolStatus> {
   return invokeOrFallback("get_tool_status", undefined, () => DEFAULT_TOOL_STATUS);
 }
 
+export async function checkForUpdate(): Promise<UpdateInfo> {
+  return invokeOrFallback("check_for_update", undefined, () => ({
+    currentVersion: "0.1.0",
+    latestVersion: "0.1.0",
+    updateAvailable: false,
+    releaseUrl: "https://github.com/jherobred/CableDrive/releases",
+    installerUrl: null,
+    installerName: null,
+    checksumUrl: null,
+    releaseNotes: null,
+  }));
+}
+
+export async function downloadAndLaunchUpdate(info: UpdateInfo): Promise<void> {
+  return invokeOrFallback("download_and_launch_update", { info }, () => {
+    throw browserPreviewError();
+  });
+}
+
 export async function openExternalUrl(url: string): Promise<void> {
   if (!isTauriRuntime()) {
     if (typeof window !== "undefined") {
@@ -297,6 +318,17 @@ export async function onTransferProgress(
     return () => {};
   }
   return listen<TransferProgressEvent>("transfer-progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function onUpdateDownloadProgress(
+  handler: (progress: UpdateDownloadProgress) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<UpdateDownloadProgress>("update-download-progress", (event) => {
     handler(event.payload);
   });
 }

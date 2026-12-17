@@ -33,6 +33,10 @@ pub fn tokens_path(base: &Path) -> PathBuf {
     base.join("tokens.dpapi")
 }
 
+pub fn updates_dir(base: &Path) -> PathBuf {
+    base.join("updates")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -44,5 +48,6 @@ mod tests {
         assert_eq!(default_staging_dir(&base), base.join("staging"));
         assert_eq!(db_path(&base), base.join("state.db"));
         assert_eq!(tokens_path(&base), base.join("tokens.dpapi"));
+        assert_eq!(updates_dir(&base), base.join("updates"));
     }
 }

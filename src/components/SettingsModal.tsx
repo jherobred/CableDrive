@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
 import { isTauriRuntime } from "../api/tauri";
-import type { AppSettings, AuthStatus, ToolStatus } from "../types/cabledrive";
+import type {
+  AppSettings,
+  AuthStatus,
+  ToolStatus,
+  UpdateInfo,
+} from "../types/cabledrive";
 import { formatBytes } from "../utils/format";
 import { AlertIcon, CloseIcon } from "./Icons";
 
@@ -11,6 +16,12 @@ export interface SettingsModalProps {
   toolStatus: ToolStatus;
   stagingFreeBytes: number;
   authStatus: AuthStatus;
+  currentVersion?: string;
+  updateInfo?: UpdateInfo | null;
+  checkingUpdate?: boolean;
+  updateCheckError?: string | null;
+  onCheckForUpdate?: () => Promise<UpdateInfo | null | void>;
+  onOpenUpdateModal?: () => void;
   onClose: () => void;
   onSaveSettings: (settings: AppSettings) => Promise<AppSettings | void>;
   onClearThumbnailCache: () => Promise<number>;
@@ -23,6 +34,12 @@ export function SettingsModal({
   toolStatus,
   stagingFreeBytes,
   authStatus,
+  currentVersion = "0.1.0",
+  updateInfo = null,
+  checkingUpdate = false,
+  updateCheckError = null,
+  onCheckForUpdate,
+  onOpenUpdateModal,
   onClose,
   onSaveSettings,
   onClearThumbnailCache,
@@ -33,6 +50,7 @@ export function SettingsModal({
   const [savedNotice, setSavedNotice] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
   const [clearedBytes, setClearedBytes] = useState<number | null>(null);
+  const [checkedUpdateOnce, setCheckedUpdateOnce] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -54,6 +72,7 @@ export function SettingsModal({
     setSavedNotice(false);
     setClearingCache(false);
     setClearedBytes(null);
+    setCheckedUpdateOnce(false);
     setErrorMessage(null);
 
     previousFocusRef.current =
@@ -188,6 +207,16 @@ export function SettingsModal({
     } finally {
       setClearingCache(false);
     }
+  }
+
+  const resolvedVersion = updateInfo?.currentVersion || currentVersion;
+
+  async function handleCheckForUpdate() {
+    if (!onCheckForUpdate) {
+      return;
+    }
+    setCheckedUpdateOnce(true);
+    await onCheckForUpdate();
   }
 
   return (
@@ -498,6 +527,57 @@ export function SettingsModal({
                   Manage Google Sign-in
                 </button>
               </div>
+            </section>
+
+            {/* App Version */}
+            <section className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    App Version
+                  </span>
+                  <span className="tabular-nums font-medium text-[var(--text-secondary)]">
+                    v{resolvedVersion}
+                  </span>
+                </div>
+                {checkingUpdate ? (
+                  <p className="m-0 text-[11px] text-[var(--text-secondary)]">
+                    Checking for updates...
+                  </p>
+                ) : updateCheckError ? (
+                  <p role="alert" className="m-0 text-[11px] text-[var(--status-error)]">
+                    {updateCheckError}
+                  </p>
+                ) : updateInfo?.updateAvailable ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenUpdateModal?.();
+                    }}
+                    className="p-0 text-left text-[11px] font-medium text-[var(--accent)] hover:underline"
+                  >
+                    Update{" "}
+                    <span className="tabular-nums">
+                      v{updateInfo.latestVersion}
+                    </span>{" "}
+                    available
+                  </button>
+                ) : (checkedUpdateOnce || updateInfo !== null) ? (
+                  <p role="status" className="m-0 text-[11px] text-[var(--status-ok)]">
+                    Up to date
+                  </p>
+                ) : null}
+              </div>
+
+              <button
+                type="button"
+                disabled={checkingUpdate || !onCheckForUpdate}
+                onClick={() => void handleCheckForUpdate()}
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] disabled:opacity-50"
+              >
+                {checkingUpdate ? "Checking..." : "Check for Updates"}
+              </button>
             </section>
           </div>
 

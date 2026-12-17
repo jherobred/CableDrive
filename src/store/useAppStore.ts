@@ -11,12 +11,14 @@ import {
 } from "react";
 import {
   cancelTransfer,
+  checkForUpdate,
   clearCompletedTransfers,
   clearThumbnailCache,
   DEFAULT_AUTH_STATUS,
   DEFAULT_SETTINGS,
   DEFAULT_TOOL_STATUS,
   deleteDestination,
+  downloadAndLaunchUpdate,
   enqueueTransfers,
   getAuthStatus,
   getDevices,
@@ -30,6 +32,7 @@ import {
   onDeviceChanged,
   onScanProgress,
   onTransferProgress,
+  onUpdateDownloadProgress,
   pauseAllTransfers,
   pauseTransfer,
   refreshDevices,
@@ -58,6 +61,8 @@ import type {
   ScanProgressEvent,
   ToolStatus,
   TransferTask,
+  UpdateDownloadProgress,
+  UpdateInfo,
 } from "../types/cabledrive";
 import {
   filterAndSortMedia,
@@ -107,6 +112,14 @@ export interface AppStoreContextValue {
   previewItem: MediaItem | null;
   modals: AppModalsState;
   thumbnailUrls: Record<string, string | null>;
+  updateInfo: UpdateInfo | null;
+  checkingUpdate: boolean;
+  updateModalOpen: boolean;
+  setUpdateModalOpen: (open: boolean) => void;
+  updateProgress: UpdateDownloadProgress | null;
+  updateError: string | null;
+  checkForUpdateAction: () => Promise<UpdateInfo | null>;
+  installUpdateAction: () => Promise<void>;
   setActiveDeviceId: (id: string | null) => void;
   refreshDevicesAction: () => Promise<void>;
   rescanActiveDevice: () => Promise<void>;
@@ -183,6 +196,33 @@ function isBrowserDemoMode(): boolean {
   } catch {
     return false;
   }
+}
+
+function isBrowserDemoUpdateFlag(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  try {
+    return new URLSearchParams(window.location.search).get("update") === "1";
+  } catch {
+    return false;
+  }
+}
+
+function createDemoUpdateInfo(): UpdateInfo {
+  return {
+    currentVersion: "0.1.0",
+    latestVersion: "0.2.0",
+    updateAvailable: true,
+    releaseUrl: "https://github.com/jherobred/CableDrive/releases/tag/v0.2.0",
+    installerUrl:
+      "https://github.com/jherobred/CableDrive/releases/download/v0.2.0/CableDrive_0.2.0_x64-setup.exe",
+    installerName: "CableDrive_0.2.0_x64-setup.exe",
+    checksumUrl:
+      "https://github.com/jherobred/CableDrive/releases/download/v0.2.0/SHA256SUMS.txt",
+    releaseNotes:
+      "- Faster USB media scanning\n- In-app GitHub Release update checker\n- Clean installer upgrade handoff",
+  };
 }
 
 function makeDemoThumb(title: string, accentRgb: string): string {
@@ -520,6 +560,12 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     settingsOpen: false,
     queueOpen: false,
   });
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateModalOpen, setUpdateModalOpenState] = useState(false);
+  const [updateProgress, setUpdateProgress] =
+    useState<UpdateDownloadProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   const [thumbnailUrls, setThumbnailUrls] = useState<Record<string, string | null>>({});
 
@@ -528,6 +574,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
   const transfersRef = useRef<TransferTask[]>([]);
   const syncingTransfersRef = useRef(false);
+  const installingUpdateRef = useRef(false);
 
   const setTransfers = useCallback((nextTransfers: TransferTask[]) => {
     transfersRef.current = nextTransfers;
@@ -708,6 +755,11 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       setToolStatus(demo.toolStatus);
       setStagingFreeBytes(demo.stagingFreeBytes);
       setSelectedIds(demo.selectedIds);
+      if (isBrowserDemoUpdateFlag()) {
+        setUpdateInfo(createDemoUpdateInfo());
+      } else {
+        setUpdateInfo(null);
+      }
       return;
     }
 
@@ -763,7 +815,27 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
     void bootstrap();
 
+    void checkForUpdate()
+      .then((info) => {
+        if (active) {
+          setUpdateInfo(info);
+        }
+      })
+      .catch(() => {});
+
     const unlisteners: Array<() => void> = [];
+
+    void onUpdateDownloadProgress((progress) => {
+      if (active) {
+        setUpdateProgress(progress);
+      }
+    }).then((unlisten) => {
+      if (active) {
+        unlisteners.push(unlisten);
+      } else {
+        unlisten();
+      }
+    });
 
     void onDeviceChanged((nextDevices) => {
       if (active) {
@@ -1118,6 +1190,71 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     setModals((prev) => ({ ...prev, queueOpen: open }));
   }, []);
 
+  const setUpdateModalOpen = useCallback((open: boolean) => {
+    setUpdateModalOpenState(open);
+    if (!open && !installingUpdateRef.current) {
+      setUpdateError(null);
+    }
+  }, []);
+
+  const checkForUpdateAction = useCallback(async () => {
+    if (demoMode) {
+      const next: UpdateInfo = isBrowserDemoUpdateFlag()
+        ? createDemoUpdateInfo()
+        : {
+            currentVersion: "0.1.0",
+            latestVersion: "0.1.0",
+            updateAvailable: false,
+            releaseUrl: "https://github.com/jherobred/CableDrive/releases",
+            installerUrl: null,
+            installerName: null,
+            checksumUrl: null,
+            releaseNotes: null,
+          };
+      setUpdateInfo(next);
+      setUpdateError(null);
+      return next;
+    }
+
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const info = await checkForUpdate();
+      setUpdateInfo(info);
+      return info;
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+      return null;
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [demoMode]);
+
+  const installUpdateAction = useCallback(async () => {
+    if (
+      !updateInfo ||
+      !updateInfo.updateAvailable ||
+      installingUpdateRef.current
+    ) {
+      return;
+    }
+    installingUpdateRef.current = true;
+    setUpdateError(null);
+    setUpdateProgress({
+      downloadedBytes: 0,
+      totalBytes: null,
+      status: "downloading",
+    });
+    try {
+      await downloadAndLaunchUpdate(updateInfo);
+    } catch (err) {
+      setUpdateProgress(null);
+      setUpdateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      installingUpdateRef.current = false;
+    }
+  }, [updateInfo]);
+
   const importOAuthClientJsonAction = useCallback(
     async (jsonContent: string) => {
       if (demoMode) {
@@ -1454,6 +1591,14 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       previewItem,
       modals,
       thumbnailUrls,
+      updateInfo,
+      checkingUpdate,
+      updateModalOpen,
+      setUpdateModalOpen,
+      updateProgress,
+      updateError,
+      checkForUpdateAction,
+      installUpdateAction,
       setActiveDeviceId,
       refreshDevicesAction,
       rescanActiveDevice,
@@ -1535,6 +1680,14 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       previewItem,
       modals,
       thumbnailUrls,
+      updateInfo,
+      checkingUpdate,
+      updateModalOpen,
+      setUpdateModalOpen,
+      updateProgress,
+      updateError,
+      checkForUpdateAction,
+      installUpdateAction,
       refreshDevicesAction,
       rescanActiveDevice,
       resetFilters,

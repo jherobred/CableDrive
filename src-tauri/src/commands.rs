@@ -7,10 +7,11 @@ use tauri_plugin_opener::OpenerExt;
 use crate::drive::{client, oauth};
 use crate::models::{
     AppSettings, AuthStatus, Destination, DeviceInfo, MediaItem, MediaType, ResolvedFolder,
-    ScanProgressEvent, ToolStatus, TransferTask,
+    ScanProgressEvent, ToolStatus, TransferTask, UpdateInfo,
 };
 use crate::storage;
 use crate::transfer::manager::available_disk_bytes;
+use crate::updater;
 use crate::{parse_thumb_protocol_path, thumb_url, AppState};
 
 fn normalize_optional_string(value: Option<String>) -> Option<String> {
@@ -364,6 +365,44 @@ pub fn get_tool_status(state: State<'_, AppState>) -> Result<ToolStatus, String>
         ffmpeg_found: ffmpeg.is_some(),
         ffmpeg_path: ffmpeg.map(|p| p.to_string_lossy().into_owned()),
     })
+}
+
+#[tauri::command]
+pub async fn check_for_update(state: State<'_, AppState>) -> Result<UpdateInfo, String> {
+    updater::check_latest_release(
+        &state.http,
+        updater::GITHUB_LATEST_RELEASE_URL,
+        env!("CARGO_PKG_VERSION"),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn download_and_launch_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    info: UpdateInfo,
+) -> Result<(), String> {
+    let updates_dir = storage::updates_dir(&state.data_dir);
+    let app_for_progress = app.clone();
+    let installer_path = updater::download_and_verify_installer(
+        &state.http,
+        &info,
+        &updates_dir,
+        move |progress| {
+            let _ = app_for_progress.emit("update-download-progress", &progress);
+        },
+    )
+    .await?;
+
+    state.transfer_manager.pause_all().await?;
+
+    std::process::Command::new(&installer_path)
+        .spawn()
+        .map_err(|e| format!("Failed to launch installer {}: {e}", installer_path.display()))?;
+
+    app.exit(0);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,9 +1,14 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { TransferProgressEvent, TransferTask } from "../../types/cabledrive";
+import type {
+  TransferProgressEvent,
+  TransferTask,
+  UpdateInfo,
+} from "../../types/cabledrive";
 import { AppStoreProvider, useAppStore } from "../useAppStore";
 
 let progressHandler: ((event: TransferProgressEvent) => void) | null = null;
+const mockCheckForUpdate = vi.fn<() => Promise<UpdateInfo>>();
 
 const mockTask: TransferTask = {
   id: "task-1",
@@ -95,8 +100,11 @@ vi.mock("../../api/tauri", () => ({
   resumeAllTransfers: vi.fn(),
   clearCompletedTransfers: vi.fn().mockResolvedValue(0),
   saveSettings: vi.fn(),
+  checkForUpdate: () => mockCheckForUpdate(),
+  downloadAndLaunchUpdate: vi.fn().mockResolvedValue(undefined),
   onDeviceChanged: vi.fn().mockResolvedValue(() => {}),
   onScanProgress: vi.fn().mockResolvedValue(() => {}),
+  onUpdateDownloadProgress: vi.fn().mockResolvedValue(() => {}),
   onTransferProgress: vi.fn().mockImplementation(async (cb: (event: TransferProgressEvent) => void) => {
     progressHandler = cb;
     return () => {
@@ -117,8 +125,20 @@ function TransferProbe() {
 describe("useAppStore transfer progress sync", () => {
   beforeEach(() => {
     progressHandler = null;
+    window.history.replaceState(null, "", "/");
     mockListTransfers.mockReset();
     mockListTransfers.mockResolvedValue([mockTask]);
+    mockCheckForUpdate.mockReset();
+    mockCheckForUpdate.mockResolvedValue({
+      currentVersion: "0.1.0",
+      latestVersion: "0.1.0",
+      updateAvailable: false,
+      releaseUrl: "https://github.com/jherobred/CableDrive/releases",
+      installerUrl: null,
+      installerName: null,
+      checksumUrl: null,
+      releaseNotes: null,
+    });
   });
 
   it("updates known transfers from progress events without re-fetching listTransfers", async () => {
@@ -194,5 +214,58 @@ describe("useAppStore transfer progress sync", () => {
         "task-new:queued:0"
       );
     });
+  });
+
+  it("swallows startup checkForUpdate errors silently and gates demo update on ?demo=1&update=1", async () => {
+    mockCheckForUpdate.mockRejectedValueOnce(new Error("offline"));
+
+    function UpdateProbe() {
+      const { updateInfo, updateError } = useAppStore();
+      return (
+        <div>
+          <span data-testid="update-available">
+            {updateInfo ? String(updateInfo.updateAvailable) : "null"}
+          </span>
+          <span data-testid="update-version">
+            {updateInfo ? updateInfo.latestVersion : "none"}
+          </span>
+          <span data-testid="update-error">{updateError ?? "none"}</span>
+        </div>
+      );
+    }
+
+    const { unmount } = render(
+      <AppStoreProvider>
+        <UpdateProbe />
+      </AppStoreProvider>
+    );
+
+    await waitFor(() => {
+      expect(mockCheckForUpdate).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByTestId("update-available")).toHaveTextContent("null");
+    expect(screen.getByTestId("update-error")).toHaveTextContent("none");
+    unmount();
+
+    window.history.replaceState(null, "", "/?demo=1");
+    const demoDefault = render(
+      <AppStoreProvider>
+        <UpdateProbe />
+      </AppStoreProvider>
+    );
+    expect(screen.getByTestId("update-available")).toHaveTextContent("null");
+    demoDefault.unmount();
+
+    window.history.replaceState(null, "", "/?demo=1&update=1");
+    const demoWithUpdate = render(
+      <AppStoreProvider>
+        <UpdateProbe />
+      </AppStoreProvider>
+    );
+    expect(screen.getByTestId("update-available")).toHaveTextContent("true");
+    expect(screen.getByTestId("update-version")).toHaveTextContent("0.2.0");
+    demoWithUpdate.unmount();
+
+    window.history.replaceState(null, "", "/");
   });
 });

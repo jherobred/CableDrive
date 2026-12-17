@@ -6,6 +6,7 @@ pub mod storage;
 pub mod thumbs;
 pub mod transfer;
 pub mod tray;
+pub mod updater;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -241,11 +242,29 @@ fn handle_thumb_protocol<R: tauri::Runtime>(
     }
 }
 
+pub fn has_quit_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|a| a.as_ref() == "--quit")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            tray::show_main_window(app);
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if has_quit_flag(&args) {
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(state) = app_handle.try_state::<AppState>() {
+                        let _ = state.transfer_manager.pause_all().await;
+                    }
+                    app_handle.exit(0);
+                });
+            } else {
+                tray::show_main_window(app);
+            }
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -261,7 +280,7 @@ pub fn run() {
 
             let settings = db.load_settings().unwrap_or_default();
             let http = reqwest::Client::builder()
-                .user_agent("CableDrive/0.1.0")
+                .user_agent(concat!("CableDrive/", env!("CARGO_PKG_VERSION")))
                 .connect_timeout(Duration::from_secs(30))
                 .build()?;
 
@@ -389,9 +408,18 @@ pub fn run() {
             commands::get_staging_free_bytes,
             commands::clear_thumbnail_cache,
             commands::get_tool_status,
+            commands::check_for_update,
+            commands::download_and_launch_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running CableDrive");
+        .build(tauri::generate_context!())
+        .expect("error while building CableDrive");
+
+    if has_quit_flag(std::env::args()) {
+        tauri_plugin_single_instance::destroy(&app);
+        std::process::exit(0);
+    }
+
+    app.run(|_, _| {});
 }
 
 #[cfg(test)]
@@ -488,5 +516,12 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("http://tauri.localhost")
         );
+    }
+
+    #[test]
+    fn test_has_quit_flag() {
+        assert!(!has_quit_flag(["CableDrive.exe"]));
+        assert!(has_quit_flag(["CableDrive.exe", "--quit"]));
+        assert!(!has_quit_flag(["CableDrive.exe", "--quit-later"]));
     }
 }

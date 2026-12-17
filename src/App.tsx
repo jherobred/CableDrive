@@ -8,6 +8,7 @@ import { QuickPreviewModal } from "./components/QuickPreviewModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { TopBar } from "./components/TopBar";
 import { TransferQueueDrawer } from "./components/TransferQueueDrawer";
+import { UpdateModal } from "./components/UpdateModal";
 import { AppStoreProvider, useAppStore } from "./store/useAppStore";
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -31,9 +32,11 @@ function StudioShell() {
     setOAuthOpen,
     setSettingsOpen,
     setQueueOpen,
+    setUpdateModalOpen,
     selectAllVisible,
     clearSelection,
     modals,
+    updateModalOpen,
     previewItem,
     filteredMediaItems,
     selectedIds,
@@ -80,10 +83,21 @@ function StudioShell() {
     setQueueOpen(!modals.queueOpen);
   }, [modals.queueOpen, setQueueOpen]);
 
+  const handleOpenUpdateModal = useCallback(() => {
+    setUpdateModalOpen(true);
+  }, [setUpdateModalOpen]);
+
+  const handleCloseUpdateModal = useCallback(() => {
+    setUpdateModalOpen(false);
+  }, [setUpdateModalOpen]);
+
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       const anyModalOpen =
-        modals.oauthOpen || modals.settingsOpen || previewItem !== null;
+        modals.oauthOpen ||
+        modals.settingsOpen ||
+        updateModalOpen ||
+        previewItem !== null;
       if (anyModalOpen) {
         return;
       }
@@ -121,6 +135,7 @@ function StudioShell() {
     modals.oauthOpen,
     modals.queueOpen,
     modals.settingsOpen,
+    updateModalOpen,
     previewItem,
     selectAllVisible,
     selectedIds.size,
@@ -140,6 +155,8 @@ function StudioShell() {
         activeDevice={store.activeDevice}
         refreshingDevices={store.refreshingDevices}
         authStatus={store.authStatus}
+        updateInfo={store.updateInfo}
+        onOpenUpdate={handleOpenUpdateModal}
         onSelectDevice={store.setActiveDeviceId}
         onRefreshDevices={() => void store.refreshDevicesAction()}
         onOpenOAuth={handleOpenOAuth}
@@ -317,10 +334,24 @@ function StudioShell() {
         toolStatus={store.toolStatus}
         stagingFreeBytes={store.stagingFreeBytes}
         authStatus={store.authStatus}
+        updateInfo={store.updateInfo}
+        checkingUpdate={store.checkingUpdate}
+        updateCheckError={store.updateError}
+        onCheckForUpdate={store.checkForUpdateAction}
+        onOpenUpdateModal={handleOpenUpdateModal}
         onClose={handleCloseSettings}
         onSaveSettings={store.saveSettingsAction}
         onClearThumbnailCache={store.clearThumbnailCacheAction}
         onOpenOAuth={handleOpenOAuth}
+      />
+
+      <UpdateModal
+        open={store.updateModalOpen}
+        updateInfo={store.updateInfo}
+        updateProgress={store.updateProgress}
+        updateError={store.updateError}
+        onClose={handleCloseUpdateModal}
+        onDownloadAndInstall={store.installUpdateAction}
       />
     </div>
   );
