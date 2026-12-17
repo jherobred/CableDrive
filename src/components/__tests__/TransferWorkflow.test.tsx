@@ -580,4 +580,96 @@ describe("Transfer workflow components", () => {
       screen.getByText(/could not remove from phone: device unplugged/i)
     ).toBeInTheDocument();
   });
+
+  it("supports Cancel All confirmation, Retry Failed, Clear Cancelled, and status filters in TransferQueueDrawer", async () => {
+    const user = userEvent.setup();
+    const onCancelAll = vi.fn().mockResolvedValue(2);
+    const onRetryAllFailed = vi.fn().mockResolvedValue(1);
+    const onClearCancelled = vi.fn().mockResolvedValue(1);
+
+    const tasks = [
+      makeTask({ id: "t-up", filename: "Active_Clip.mp4", state: "uploading" }),
+      makeTask({ id: "t-fail", filename: "Failed_Clip.mp4", state: "failed" }),
+      makeTask({ id: "t-done", filename: "Done_Clip.mp4", state: "completed" }),
+      makeTask({ id: "t-can", filename: "Old_Cancel.mp4", state: "cancelled" }),
+    ];
+
+    render(
+      <TransferQueueDrawer
+        open={true}
+        transfers={tasks}
+        transferSpeeds={{}}
+        activeDestination={makeDestination()}
+        onClose={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onRetry={vi.fn()}
+        onCancel={vi.fn()}
+        onPauseAll={vi.fn()}
+        onResumeAll={vi.fn()}
+        onCancelAll={onCancelAll}
+        onRetryAllFailed={onRetryAllFailed}
+        onClearFinished={vi.fn()}
+        onClearCancelled={onClearCancelled}
+      />
+    );
+
+    // Filter to Failed only
+    await user.click(screen.getByRole("button", { name: /^Failed 1$/i }));
+    expect(screen.getByText("Failed_Clip.mp4")).toBeInTheDocument();
+    expect(screen.queryByText("Active_Clip.mp4")).not.toBeInTheDocument();
+
+    // Retry all failed
+    await user.click(screen.getByRole("button", { name: /Retry Failed \(\s*1\s*\)/i }));
+    expect(onRetryAllFailed).toHaveBeenCalledTimes(1);
+
+    // Cancel All requires 2-step inline confirmation
+    await user.click(screen.getByRole("button", { name: /^Cancel All$/i }));
+    expect(onCancelAll).not.toHaveBeenCalled();
+    await user.click(
+      screen.getByRole("button", { name: /Confirm Cancel All \(\s*2\s*\)/i })
+    );
+    expect(onCancelAll).toHaveBeenCalledTimes(1);
+
+    // Switch to Cancelled Log tab and clear cancelled
+    await user.click(screen.getByRole("tab", { name: /Cancelled Log/i }));
+    expect(screen.getByText("Old_Cancel.mp4")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Clear Cancelled$/i }));
+    expect(onClearCancelled).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports one-click Upload All in ActionDock when nothing is selected", async () => {
+    const user = userEvent.setup();
+    const onUploadAllVisible = vi.fn();
+
+    render(
+      <ActionDock
+        selectedCount={0}
+        selectedBytes={0}
+        visibleMediaCount={42}
+        visibleMediaBytes={8_000_000_000}
+        destinations={[makeDestination()]}
+        activeDestinationId="dest-1"
+        skipDuplicates={true}
+        authStatus={signedInAuth}
+        transfers={[]}
+        queueOpen={false}
+        onClearSelection={vi.fn()}
+        onSelectAllVisible={vi.fn()}
+        onSelectDestination={vi.fn()}
+        onToggleSkipDuplicates={vi.fn()}
+        onToggleQueue={vi.fn()}
+        onStartUpload={vi.fn()}
+        onUploadAllVisible={onUploadAllVisible}
+        onRequireAuth={vi.fn()}
+      />
+    );
+
+    const uploadAllBtn = screen.getByRole("button", {
+      name: /Upload All \(\s*42\s*\)/i,
+    });
+    expect(uploadAllBtn).toBeEnabled();
+    await user.click(uploadAllBtn);
+    expect(onUploadAllVisible).toHaveBeenCalledTimes(1);
+  });
 });

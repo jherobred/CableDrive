@@ -1,6 +1,6 @@
 [package]
 name = "cabledrive-setup"
-version = "0.2.0"
+version = "0.2.1"
 description = "CableDrive Windows installer and uninstaller."
 authors = ["Jhems Robert B. Reduta"]
 license = "MIT"

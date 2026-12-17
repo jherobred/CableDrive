@@ -706,7 +706,14 @@ export function MediaGallery({
             onClick={onSelectAll}
             className="h-8 rounded-md border border-[#262B36] bg-[#1C2028] px-3 text-xs font-medium text-[#F3F5F8] transition-colors hover:border-[#3B82F6] disabled:opacity-50"
           >
-            Select All
+            {visibleItems.length > 0 ? (
+              <span>
+                Select All (
+                <span className="tabular-nums">{visibleItems.length}</span>)
+              </span>
+            ) : (
+              "Select All"
+            )}
           </button>
           <button
             type="button"

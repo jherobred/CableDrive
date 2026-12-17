@@ -786,6 +786,7 @@ pub async fn pull_adb_file(
     }
 
     let output = adb_command(adb_path)
+        .kill_on_drop(true)
         .arg("-s")
         .arg(serial)
         .arg("pull")

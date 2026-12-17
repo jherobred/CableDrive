@@ -121,6 +121,7 @@ type DiskFreeProvider = Arc<dyn Fn(&Path) -> Result<u64, String> + Send + Sync>;
 
 struct TaskEntry {
     ctrl: AtomicU8,
+    bulk_handled: AtomicBool,
     finished: AtomicBool,
     ctrl_notify: Notify,
     done_notify: Notify,
@@ -130,6 +131,7 @@ impl TaskEntry {
     fn new() -> Self {
         Self {
             ctrl: AtomicU8::new(CTRL_RUN),
+            bulk_handled: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             ctrl_notify: Notify::new(),
             done_notify: Notify::new(),
@@ -144,9 +146,32 @@ impl TaskEntry {
         }
     }
 
+    fn is_bulk_handled(&self) -> bool {
+        self.bulk_handled.load(Ordering::SeqCst)
+    }
+
     fn set_control(&self, value: u8) {
         self.ctrl.store(value, Ordering::SeqCst);
         self.ctrl_notify.notify_waiters();
+    }
+
+    fn set_bulk_control(&self, value: u8) {
+        self.bulk_handled.store(true, Ordering::SeqCst);
+        self.ctrl.store(value, Ordering::SeqCst);
+        self.ctrl_notify.notify_waiters();
+    }
+
+    async fn wait_done(&self) {
+        loop {
+            if self.finished.load(Ordering::SeqCst) {
+                return;
+            }
+            let notified = self.done_notify.notified();
+            if self.finished.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     async fn wait_control_stop(&self) {
@@ -369,10 +394,15 @@ impl TransferManager {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| destination.drive_name.clone());
 
+        let mut active_keys = self.db.list_active_dedup_keys(&destination.folder_id)?;
         let mut created = Vec::with_capacity(items.len());
         let mut entries = Vec::with_capacity(items.len());
 
         for item in items {
+            let dedup_key = (item.device_serial.clone(), item.device_path.clone());
+            if !active_keys.insert(dedup_key) {
+                continue;
+            }
             let task = TransferTask {
                 id: uuid::Uuid::new_v4().to_string(),
                 device_serial: item.device_serial,
@@ -393,11 +423,16 @@ impl TransferManager {
                 created_at: now,
                 updated_at: now,
             };
-            self.db.insert_transfer(&task)?;
             let entry = Arc::new(TaskEntry::new());
             entries.push((task.id.clone(), entry));
             created.push(task);
         }
+
+        if created.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.db.insert_transfers_batch(&created)?;
 
         {
             let mut map = self
@@ -410,19 +445,6 @@ impl TransferManager {
         }
 
         let _ = self.db.touch_destination(&destination.id, now);
-
-        for task in &created {
-            self.emit_progress(TransferProgressEvent {
-                task_id: task.id.clone(),
-                state: TransferState::Queued,
-                bytes_uploaded: 0,
-                total_bytes: task.total_bytes,
-                speed_bps: 0,
-                eta_seconds: None,
-                error_message: None,
-                drive_file_id: None,
-            });
-        }
 
         for (task_id, entry) in entries {
             let mgr = Arc::clone(self);
@@ -609,38 +631,132 @@ impl TransferManager {
     }
 
     pub async fn pause_all(&self) -> Result<(), String> {
-        {
+        let active_entries: Vec<Arc<TaskEntry>> = {
             let map = self
                 .controls
                 .lock()
                 .map_err(|e| format!("controls lock poisoned: {e}"))?;
-            for entry in map.values() {
-                entry.set_control(CTRL_PAUSE);
-            }
+            map.values()
+                .map(|entry| {
+                    entry.set_bulk_control(CTRL_PAUSE);
+                    Arc::clone(entry)
+                })
+                .collect()
+        };
+
+        for entry in active_entries {
+            entry.wait_done().await;
         }
 
-        let tasks = self.db.list_transfers()?;
-        for task in tasks {
-            if is_pausable_state(task.state) {
-                self.pause_task(&task.id).await?;
-            }
-        }
+        self.db.bulk_pause_transfers()?;
         Ok(())
+    }
+
+    pub async fn cancel_all(&self) -> Result<usize, String> {
+        let active_entries: Vec<Arc<TaskEntry>> = {
+            let map = self
+                .controls
+                .lock()
+                .map_err(|e| format!("controls lock poisoned: {e}"))?;
+            map.values()
+                .map(|entry| {
+                    entry.set_bulk_control(CTRL_CANCEL);
+                    Arc::clone(entry)
+                })
+                .collect()
+        };
+
+        for entry in active_entries {
+            entry.wait_done().await;
+        }
+
+        let (cancelled_count, staged_paths) = self.db.bulk_cancel_transfers()?;
+        for staged in staged_paths {
+            remove_staged_file(Some(&staged));
+        }
+        Ok(cancelled_count)
     }
 
     pub async fn resume_all(self: &Arc<Self>) -> Result<(), String> {
-        let tasks = self.db.list_transfers()?;
-        for task in tasks.into_iter().rev() {
-            if task.state == TransferState::Paused {
-                self.resume_task(&task.id).await?;
+        let existing_entries: Vec<Arc<TaskEntry>> = {
+            let map = self
+                .controls
+                .lock()
+                .map_err(|e| format!("controls lock poisoned: {e}"))?;
+            map.values()
+                .filter(|e| e.control() != UploadControl::Run)
+                .map(Arc::clone)
+                .collect()
+        };
+        for entry in existing_entries {
+            entry.wait_done().await;
+        }
+
+        let tasks = self.db.bulk_requeue_by_state(TransferState::Paused)?;
+        if tasks.is_empty() {
+            return Ok(());
+        }
+
+        let mut spawned = Vec::with_capacity(tasks.len());
+        {
+            let mut map = self
+                .controls
+                .lock()
+                .map_err(|e| format!("controls lock poisoned: {e}"))?;
+            for task in tasks {
+                let entry = Arc::new(TaskEntry::new());
+                map.insert(task.id.clone(), Arc::clone(&entry));
+                spawned.push((task.id, entry));
             }
+        }
+
+        for (task_id, entry) in spawned {
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                mgr.run_task(task_id, entry, false).await;
+            });
         }
         Ok(())
     }
 
+    pub async fn retry_all_failed(self: &Arc<Self>) -> Result<usize, String> {
+        let tasks = self.db.bulk_requeue_by_state(TransferState::Failed)?;
+        let count = tasks.len();
+        if count == 0 {
+            return Ok(0);
+        }
+
+        let skip_dups = self
+            .db
+            .load_settings()
+            .map(|s| s.skip_duplicates)
+            .unwrap_or(false);
+
+        let mut spawned = Vec::with_capacity(count);
+        {
+            let mut map = self
+                .controls
+                .lock()
+                .map_err(|e| format!("controls lock poisoned: {e}"))?;
+            for task in tasks {
+                let entry = Arc::new(TaskEntry::new());
+                map.insert(task.id.clone(), Arc::clone(&entry));
+                spawned.push((task.id, entry));
+            }
+        }
+
+        for (task_id, entry) in spawned {
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                mgr.run_task(task_id, entry, skip_dups).await;
+            });
+        }
+        Ok(count)
+    }
+
     pub fn active_count(&self) -> usize {
-        if let Ok(tasks) = self.db.list_transfers() {
-            return tasks.iter().filter(|t| is_active_state(t.state)).count();
+        if let Ok(count) = self.db.count_active_transfers() {
+            return count;
         }
         self.controls.lock().map(|m| m.len()).unwrap_or(0)
     }
@@ -734,7 +850,9 @@ impl TransferManager {
         };
 
         if entry.control() != UploadControl::Run {
-            self.handle_early_control(&task_id, entry.control(), None, None, None);
+            if !entry.is_bulk_handled() {
+                self.handle_early_control(&task_id, entry.control(), None, None, None);
+            }
             return;
         }
 
@@ -742,7 +860,9 @@ impl TransferManager {
         let _permit = tokio::select! {
             biased;
             _ = entry.wait_control_stop() => {
-                self.handle_early_control(&task_id, entry.control(), None, None, None);
+                if !entry.is_bulk_handled() {
+                    self.handle_early_control(&task_id, entry.control(), None, None, None);
+                }
                 return;
             }
             res = sem.acquire_owned() => match res {
@@ -752,7 +872,9 @@ impl TransferManager {
         };
 
         if entry.control() != UploadControl::Run {
-            self.handle_early_control(&task_id, entry.control(), None, None, None);
+            if !entry.is_bulk_handled() {
+                self.handle_early_control(&task_id, entry.control(), None, None, None);
+            }
             return;
         }
 
@@ -1090,15 +1212,27 @@ impl TransferManager {
                         drive_file_id: None,
                     });
 
-                    let pull_result = self
-                        .media_source
-                        .pull_to_file(
-                            &task.device_serial,
-                            task.transport,
-                            &task.device_path,
-                            &dest_path,
-                        )
-                        .await;
+                    let pull_result = if task.transport == TransportMode::Adb {
+                        tokio::select! {
+                            biased;
+                            _ = entry.wait_control_stop() => Err("ADB pull interrupted".to_string()),
+                            res = self.media_source.pull_to_file(
+                                &task.device_serial,
+                                task.transport,
+                                &task.device_path,
+                                &dest_path,
+                            ) => res,
+                        }
+                    } else {
+                        self.media_source
+                            .pull_to_file(
+                                &task.device_serial,
+                                task.transport,
+                                &task.device_path,
+                                &dest_path,
+                            )
+                            .await
+                    };
                     drop(usb_guard);
 
                     match entry.control() {
@@ -3064,6 +3198,197 @@ mod tests {
         assert_eq!(deleted_events.lock().unwrap()[1].task_id, t_dup[0].id);
 
         srv_handle.await.expect("mock server done");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_bulk_enqueue_dedup_pause_resume_cancel_and_retry_failed() {
+        struct HoldingPullSource {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+            fail_all: AtomicBool,
+        }
+
+        impl MediaSource for HoldingPullSource {
+            fn pull_to_file<'a>(
+                &'a self,
+                _device_serial: &'a str,
+                _transport: TransportMode,
+                _device_path: &'a str,
+                dest_path: &'a Path,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                let should_fail = self.fail_all.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    let _ = tokio::fs::write(dest_path, b"staging-bytes").await;
+                    started.notify_waiters();
+                    if should_fail {
+                        return Err("simulated usb error".to_string());
+                    }
+                    release.notified().await;
+                    Err("released".to_string())
+                })
+            }
+
+            fn open_adb_stream<'a>(
+                &'a self,
+                _device_serial: &'a str,
+                _device_path: &'a str,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<Box<dyn AsyncRead + Unpin + Send>, String>> + Send + 'a>,
+            > {
+                Box::pin(async { Err("unused".to_string()) })
+            }
+
+            fn delete_file<'a>(
+                &'a self,
+                _device_serial: &'a str,
+                _transport: TransportMode,
+                _device_path: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cabledrive-mgr-bulk-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let staging_dir = tmp.join("staging");
+        let tokens_path = tmp.join("tokens.dpapi");
+        let db = Arc::new(Database::open_in_memory().expect("open db"));
+        seed_auth(&db, &tokens_path);
+
+        let completed = TransferTask {
+            id: "done-keep".to_string(),
+            device_serial: "SER123".to_string(),
+            transport: TransportMode::Adb,
+            device_path: "/sdcard/DCIM/Camera/already_done.jpg".to_string(),
+            filename: "already_done.jpg".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            total_bytes: 1024,
+            staged_path: None,
+            destination_folder_id: "folder-abc".to_string(),
+            destination_name: "Camera Roll".to_string(),
+            session_uri: None,
+            bytes_uploaded: 1024,
+            drive_file_id: Some("drive-done-1".to_string()),
+            state: TransferState::Completed,
+            error_message: None,
+            delete_after_upload: false,
+            created_at: 1_760_000_000,
+            updated_at: 1_760_000_000,
+        };
+        db.insert_transfer(&completed).expect("insert completed");
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let src = Arc::new(HoldingPullSource {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            fail_all: AtomicBool::new(false),
+        });
+
+        let mgr = TransferManager::with_options(
+            Arc::clone(&db),
+            tokens_path,
+            staging_dir.clone(),
+            src.clone(),
+            reqwest::Client::new(),
+            Arc::new(|_| {}),
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+            "http://127.0.0.1:9".to_string(),
+            10,
+            Arc::new(|_| Ok(50_000_000_000)),
+        );
+
+        // Enqueue 120 ADB items in one batch transaction
+        let items: Vec<MediaItem> = (0..120)
+            .map(|i| make_media_item(&format!("IMG_{i:04}.jpg"), TransportMode::Adb, 1024))
+            .collect();
+        let created = mgr
+            .enqueue_batch(items.clone(), &make_destination(), false, false)
+            .await
+            .expect("enqueue 120 items");
+        assert_eq!(created.len(), 120);
+
+        // Re-enqueuing the same active items should deduplicate cleanly
+        let dup_batch = mgr
+            .enqueue_batch(items, &make_destination(), false, false)
+            .await
+            .expect("re-enqueue active items");
+        assert!(dup_batch.is_empty());
+
+        started.notified().await;
+
+        // Mass pause aborts in-flight ADB pull immediately and pauses all 120 rows
+        mgr.pause_all().await.expect("pause_all");
+        assert_eq!(mgr.active_count(), 0);
+        let after_pause = db.list_transfers().unwrap();
+        assert_eq!(
+            after_pause
+                .iter()
+                .filter(|t| t.state == TransferState::Paused)
+                .count(),
+            120
+        );
+        assert_eq!(
+            db.get_transfer("done-keep").unwrap().unwrap().state,
+            TransferState::Completed
+        );
+
+        // Mass cancel moves all 120 paused tasks to Cancelled and leaves Completed untouched
+        let cancelled = mgr.cancel_all().await.expect("cancel_all");
+        assert_eq!(cancelled, 120);
+        let after_cancel = db.list_transfers().unwrap();
+        assert_eq!(
+            after_cancel
+                .iter()
+                .filter(|t| t.state == TransferState::Cancelled)
+                .count(),
+            120
+        );
+        assert_eq!(
+            db.get_transfer("done-keep").unwrap().unwrap().state,
+            TransferState::Completed
+        );
+
+        // Clear only cancelled rows without touching Completed
+        let cleared = db.clear_cancelled_transfers().expect("clear cancelled");
+        assert_eq!(cleared, 120);
+        assert_eq!(db.list_transfers().unwrap().len(), 1);
+
+        // Verify retry_all_failed requeues failed items
+        src.fail_all.store(true, Ordering::SeqCst);
+        let fail_items = vec![
+            make_media_item("fail_1.jpg", TransportMode::Adb, 1024),
+            make_media_item("fail_2.jpg", TransportMode::Adb, 1024),
+        ];
+        mgr.enqueue_batch(fail_items, &make_destination(), false, false)
+            .await
+            .expect("enqueue fail items");
+        for _ in 0..100 {
+            if mgr.active_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            db.list_transfers()
+                .unwrap()
+                .iter()
+                .filter(|t| t.state == TransferState::Failed)
+                .count(),
+            2
+        );
+
+        src.fail_all.store(false, Ordering::SeqCst);
+        let retried = mgr.retry_all_failed().await.expect("retry_all_failed");
+        assert_eq!(retried, 2);
+        mgr.cancel_all().await.expect("cleanup cancel_all");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

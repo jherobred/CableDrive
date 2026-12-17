@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -101,7 +102,7 @@ impl Database {
             .map_err(|e| format!("database mutex poisoned: {e}"))
     }
 
-    /// Transitions rows interrupted mid-flight (`uploading` or `staging`) back to `paused`
+    /// Transitions rows interrupted mid-flight (`queued`, `uploading`, or `staging`) back to `paused`
     /// while preserving `session_uri`, `bytes_uploaded`, and `staged_path`.
     pub fn recover_interrupted_transfers(&self) -> Result<usize, String> {
         let conn = self.lock_conn()?;
@@ -109,7 +110,7 @@ impl Database {
         conn.execute(
             "UPDATE transfer_tasks
              SET state = 'paused', updated_at = ?1
-             WHERE state IN ('uploading', 'staging')",
+             WHERE state IN ('queued', 'uploading', 'staging')",
             params![now],
         )
         .map_err(|e| format!("failed to recover interrupted transfers: {e}"))
@@ -248,6 +249,191 @@ impl Database {
         Ok(())
     }
 
+    pub fn insert_transfers_batch(&self, tasks: &[TransferTask]) -> Result<(), String> {
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start batch transfer transaction: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO transfer_tasks (
+                         id, device_serial, transport, device_path, filename, mime_type, total_bytes,
+                         staged_path, destination_folder_id, destination_name, session_uri, bytes_uploaded,
+                         drive_file_id, state, error_message, created_at, updated_at, delete_after_upload
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                )
+                .map_err(|e| format!("failed to prepare batch insert transfer query: {e}"))?;
+
+            for task in tasks {
+                let total_bytes = u64_to_i64(task.total_bytes, "total_bytes")?;
+                let bytes_uploaded = u64_to_i64(task.bytes_uploaded, "bytes_uploaded")?;
+                stmt.execute(params![
+                    task.id,
+                    task.device_serial,
+                    transport_to_str(task.transport),
+                    task.device_path,
+                    task.filename,
+                    task.mime_type,
+                    total_bytes,
+                    task.staged_path,
+                    task.destination_folder_id,
+                    task.destination_name,
+                    task.session_uri,
+                    bytes_uploaded,
+                    task.drive_file_id,
+                    state_to_str(task.state),
+                    task.error_message,
+                    task.created_at,
+                    task.updated_at,
+                    bool_to_i64(task.delete_after_upload),
+                ])
+                .map_err(|e| format!("failed to insert transfer {}: {e}", task.id))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit batch transfer transaction: {e}"))
+    }
+
+    pub fn count_active_transfers(&self) -> Result<usize, String> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM transfer_tasks
+                 WHERE state IN ('queued', 'staging', 'uploading', 'verifying')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to count active transfers: {e}"))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn list_active_dedup_keys(
+        &self,
+        destination_folder_id: &str,
+    ) -> Result<HashSet<(String, String)>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT device_serial, device_path FROM transfer_tasks
+                 WHERE destination_folder_id = ?1
+                   AND state IN ('queued', 'staging', 'uploading', 'verifying', 'paused')",
+            )
+            .map_err(|e| format!("failed to prepare active dedup query: {e}"))?;
+        let rows = stmt
+            .query_map(params![destination_folder_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("failed to query active dedup keys: {e}"))?;
+        let mut keys = HashSet::new();
+        for row in rows {
+            keys.insert(row.map_err(|e| format!("failed to decode dedup key: {e}"))?);
+        }
+        Ok(keys)
+    }
+
+    pub fn bulk_pause_transfers(&self) -> Result<usize, String> {
+        let conn = self.lock_conn()?;
+        let now = now_epoch();
+        conn.execute(
+            "UPDATE transfer_tasks
+             SET state = 'paused', updated_at = ?1
+             WHERE state IN ('queued', 'staging', 'uploading')",
+            params![now],
+        )
+        .map_err(|e| format!("failed to pause all transfers: {e}"))
+    }
+
+    pub fn bulk_cancel_transfers(&self) -> Result<(usize, Vec<String>), String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start cancel-all transaction: {e}"))?;
+        let staged_paths: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT staged_path FROM transfer_tasks
+                     WHERE staged_path IS NOT NULL
+                       AND state IN ('queued', 'staging', 'uploading', 'paused', 'failed')",
+                )
+                .map_err(|e| format!("failed to query staged paths for cancel all: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("failed to read staged paths: {e}"))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| format!("failed to decode staged path: {e}"))?);
+            }
+            out
+        };
+        let now = now_epoch();
+        let updated = tx
+            .execute(
+                "UPDATE transfer_tasks
+                 SET state = 'cancelled',
+                     session_uri = NULL,
+                     staged_path = NULL,
+                     drive_file_id = NULL,
+                     error_message = NULL,
+                     updated_at = ?1
+                 WHERE state IN ('queued', 'staging', 'uploading', 'paused', 'failed')",
+                params![now],
+            )
+            .map_err(|e| format!("failed to cancel all transfers: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("failed to commit cancel-all transaction: {e}"))?;
+        Ok((updated, staged_paths))
+    }
+
+    pub fn bulk_requeue_by_state(&self, from_state: TransferState) -> Result<Vec<TransferTask>, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("failed to start requeue transaction: {e}"))?;
+        let from_str = state_to_str(from_state);
+        let tasks: Vec<TransferTask> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, device_serial, transport, device_path, filename, mime_type, total_bytes,
+                            staged_path, destination_folder_id, destination_name, session_uri, bytes_uploaded,
+                            drive_file_id, state, error_message, created_at, updated_at, delete_after_upload
+                     FROM transfer_tasks
+                     WHERE state = ?1
+                     ORDER BY created_at ASC, rowid ASC",
+                )
+                .map_err(|e| format!("failed to prepare bulk requeue query: {e}"))?;
+            let rows = stmt
+                .query_map(params![from_str], row_to_transfer)
+                .map_err(|e| format!("failed to query tasks for bulk requeue: {e}"))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| format!("failed to decode transfer row: {e}"))?);
+            }
+            out
+        };
+
+        if !tasks.is_empty() {
+            let now = now_epoch();
+            tx.execute(
+                "UPDATE transfer_tasks
+                 SET state = 'queued',
+                     drive_file_id = NULL,
+                     error_message = NULL,
+                     updated_at = ?1
+                 WHERE state = ?2",
+                params![now, from_str],
+            )
+            .map_err(|e| format!("failed to update tasks during bulk requeue: {e}"))?;
+        }
+
+        tx.commit()
+            .map_err(|e| format!("failed to commit bulk requeue transaction: {e}"))?;
+        Ok(tasks)
+    }
+
     pub fn list_transfers(&self) -> Result<Vec<TransferTask>, String> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
@@ -340,6 +526,12 @@ impl Database {
             [],
         )
         .map_err(|e| format!("failed to clear completed transfers: {e}"))
+    }
+
+    pub fn clear_cancelled_transfers(&self) -> Result<usize, String> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM transfer_tasks WHERE state = 'cancelled'", [])
+            .map_err(|e| format!("failed to clear cancelled transfers: {e}"))
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
@@ -691,7 +883,7 @@ mod tests {
         let recovered = db
             .recover_interrupted_transfers()
             .expect("recover interrupted transfers");
-        assert_eq!(recovered, 2);
+        assert_eq!(recovered, 3);
 
         let got_uploading = db.get_transfer("t-uploading").unwrap().unwrap();
         assert_eq!(got_uploading.state, TransferState::Paused);
@@ -713,7 +905,7 @@ mod tests {
         );
 
         let got_queued = db.get_transfer("t-queued").unwrap().unwrap();
-        assert_eq!(got_queued.state, TransferState::Queued);
+        assert_eq!(got_queued.state, TransferState::Paused);
 
         let got_completed = db.get_transfer("t-completed").unwrap().unwrap();
         assert_eq!(got_completed.state, TransferState::Completed);

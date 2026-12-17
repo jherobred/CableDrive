@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { ActionDock } from "./components/ActionDock";
 import { DriveGallery } from "./components/DriveGallery";
 import { AlertIcon, CloseIcon } from "./components/Icons";
@@ -46,6 +46,11 @@ function StudioShell() {
   const pausedCount = store.transfers.filter(
     (task) => task.state === "paused"
   ).length;
+  const visibleMediaBytes = useMemo(
+    () =>
+      filteredMediaItems.reduce((sum, item) => sum + item.sizeBytes, 0),
+    [filteredMediaItems]
+  );
   const showTopRecoveryStrip =
     !modals.queueOpen && pausedCount > 0 && !store.recoveryBannerDismissed;
 
@@ -322,12 +327,17 @@ function StudioShell() {
         onCancel={store.cancelTransferAction}
         onPauseAll={store.pauseAllTransfersAction}
         onResumeAll={store.resumeAllTransfersAction}
+        onCancelAll={store.cancelAllTransfersAction}
+        onRetryAllFailed={store.retryAllFailedTransfersAction}
         onClearFinished={store.clearCompletedTransfersAction}
+        onClearCancelled={store.clearCancelledTransfersAction}
       />
 
       <ActionDock
         selectedCount={store.selectedIds.size}
         selectedBytes={store.selectedBytes}
+        visibleMediaCount={filteredMediaItems.length}
+        visibleMediaBytes={visibleMediaBytes}
         destinations={store.destinations}
         activeDestinationId={store.activeDestinationId}
         skipDuplicates={store.settings.skipDuplicates}
@@ -338,6 +348,7 @@ function StudioShell() {
         queueOpen={modals.queueOpen}
         uploading={store.uploading}
         onClearSelection={store.clearSelection}
+        onSelectAllVisible={store.selectAllVisible}
         onSelectDestination={store.setActiveDestinationId}
         onToggleSkipDuplicates={(skip) =>
           void store.toggleSkipDuplicatesAction(skip)
@@ -345,6 +356,7 @@ function StudioShell() {
         onToggleDeleteAfterUpload={store.setDeleteAfterUpload}
         onToggleQueue={handleToggleQueue}
         onStartUpload={store.startUploadAction}
+        onUploadAllVisible={store.uploadAllVisibleAction}
         onRequireAuth={handleOpenOAuth}
       />
 

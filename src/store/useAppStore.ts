@@ -11,8 +11,10 @@ import {
 } from "react";
 import {
   applyInPlaceUpdate,
+  cancelAllTransfers,
   cancelTransfer,
   checkForUpdate,
+  clearCancelledTransfers,
   clearCompletedTransfers,
   clearThumbnailCache,
   DEFAULT_AUTH_STATUS,
@@ -47,6 +49,7 @@ import {
   resolveDriveFolder,
   resumeAllTransfers,
   resumeTransfer,
+  retryAllFailedTransfers,
   retryTransfer,
   saveDestination,
   saveOauthClientManual,
@@ -190,6 +193,7 @@ export interface AppStoreContextValue {
   saveSettingsAction: (nextSettings: AppSettings) => Promise<AppSettings>;
   toggleSkipDuplicatesAction: (skip: boolean) => Promise<void>;
   startUploadAction: () => Promise<void>;
+  uploadAllVisibleAction: () => Promise<void>;
   clearUploadError: () => void;
   dismissRecoveryBanner: () => void;
   pauseTransferAction: (taskId: string) => Promise<void>;
@@ -198,7 +202,10 @@ export interface AppStoreContextValue {
   cancelTransferAction: (taskId: string) => Promise<void>;
   pauseAllTransfersAction: () => Promise<void>;
   resumeAllTransfersAction: () => Promise<void>;
+  cancelAllTransfersAction: () => Promise<number>;
+  retryAllFailedTransfersAction: () => Promise<number>;
   clearCompletedTransfersAction: () => Promise<number>;
+  clearCancelledTransfersAction: () => Promise<number>;
   refreshAuthStatus: () => Promise<AuthStatus>;
   refreshDestinations: () => Promise<Destination[]>;
   refreshTransfers: () => Promise<TransferTask[]>;
@@ -1323,13 +1330,23 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       if (!active) {
         return;
       }
-      setTransferSpeeds((prev) => ({
-        ...prev,
-        [progress.taskId]: {
-          speedBps: progress.speedBps,
-          etaSeconds: progress.etaSeconds,
-        },
-      }));
+      setTransferSpeeds((prev) => {
+        if (progress.state === "uploading") {
+          return {
+            ...prev,
+            [progress.taskId]: {
+              speedBps: progress.speedBps,
+              etaSeconds: progress.etaSeconds,
+            },
+          };
+        }
+        if (!(progress.taskId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[progress.taskId];
+        return next;
+      });
 
       const current = transfersRef.current;
       const known = current.some((task) => task.id === progress.taskId);
@@ -2009,70 +2026,79 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     setRecoveryBannerDismissed(true);
   }, []);
 
-  const startUploadAction = useCallback(async () => {
-    const dest = destinations.find((d) => d.id === activeDestinationId);
-    const itemsToUpload = mediaItems.filter((item) => selectedIds.has(item.id));
-    if (!dest || itemsToUpload.length === 0) {
-      return;
-    }
-
-    setUploading(true);
-    setUploadError(null);
-    try {
-      if (demoMode) {
-        const now = Math.floor(Date.now() / 1000);
-        const created: TransferTask[] = itemsToUpload.map((item, idx) => ({
-          id: `demo-enqueue-${now}-${idx}`,
-          deviceSerial: item.deviceSerial,
-          transport: item.transport,
-          devicePath: item.devicePath,
-          filename: item.filename,
-          mimeType: item.mimeType,
-          totalBytes: item.sizeBytes,
-          stagedPath: null,
-          destinationFolderId: dest.folderId,
-          destinationName: dest.customLabel || dest.driveName,
-          sessionUri: null,
-          bytesUploaded: 0,
-          driveFileId: null,
-          state: "queued",
-          errorMessage: null,
-          deleteAfterUpload,
-          createdAt: now,
-          updatedAt: now,
-        }));
-        setTransfers([...created, ...transfersRef.current]);
-        setSelectedIds(new Set());
-        setModals((prev) => ({ ...prev, queueOpen: true }));
+  const enqueueMediaItems = useCallback(
+    async (itemsToUpload: MediaItem[]) => {
+      const dest = destinations.find((d) => d.id === activeDestinationId);
+      if (!dest || itemsToUpload.length === 0) {
         return;
       }
 
-      await enqueueTransfers(
-        itemsToUpload,
-        dest.id,
-        settings.skipDuplicates,
-        deleteAfterUpload
-      );
-      await refreshTransfers();
-      setSelectedIds(new Set());
-      lastAnchorIdRef.current = null;
-      setModals((prev) => ({ ...prev, queueOpen: true }));
-    } catch (err) {
-      setUploadError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setUploading(false);
-    }
-  }, [
-    activeDestinationId,
-    deleteAfterUpload,
-    demoMode,
-    destinations,
-    mediaItems,
-    refreshTransfers,
-    selectedIds,
-    setTransfers,
-    settings.skipDuplicates,
-  ]);
+      setUploading(true);
+      setUploadError(null);
+      try {
+        if (demoMode) {
+          const now = Math.floor(Date.now() / 1000);
+          const created: TransferTask[] = itemsToUpload.map((item, idx) => ({
+            id: `demo-enqueue-${now}-${idx}`,
+            deviceSerial: item.deviceSerial,
+            transport: item.transport,
+            devicePath: item.devicePath,
+            filename: item.filename,
+            mimeType: item.mimeType,
+            totalBytes: item.sizeBytes,
+            stagedPath: null,
+            destinationFolderId: dest.folderId,
+            destinationName: dest.customLabel || dest.driveName,
+            sessionUri: null,
+            bytesUploaded: 0,
+            driveFileId: null,
+            state: "queued",
+            errorMessage: null,
+            deleteAfterUpload,
+            createdAt: now,
+            updatedAt: now,
+          }));
+          setTransfers([...created, ...transfersRef.current]);
+          setSelectedIds(new Set());
+          setModals((prev) => ({ ...prev, queueOpen: true }));
+          return;
+        }
+
+        await enqueueTransfers(
+          itemsToUpload,
+          dest.id,
+          settings.skipDuplicates,
+          deleteAfterUpload
+        );
+        await refreshTransfers();
+        setSelectedIds(new Set());
+        lastAnchorIdRef.current = null;
+        setModals((prev) => ({ ...prev, queueOpen: true }));
+      } catch (err) {
+        setUploadError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setUploading(false);
+      }
+    },
+    [
+      activeDestinationId,
+      deleteAfterUpload,
+      demoMode,
+      destinations,
+      refreshTransfers,
+      setTransfers,
+      settings.skipDuplicates,
+    ]
+  );
+
+  const startUploadAction = useCallback(async () => {
+    const itemsToUpload = mediaItems.filter((item) => selectedIds.has(item.id));
+    await enqueueMediaItems(itemsToUpload);
+  }, [enqueueMediaItems, mediaItems, selectedIds]);
+
+  const uploadAllVisibleAction = useCallback(async () => {
+    await enqueueMediaItems(filteredMediaItems);
+  }, [enqueueMediaItems, filteredMediaItems]);
 
   const pauseTransferAction = useCallback(
     async (taskId: string) => {
@@ -2173,6 +2199,58 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     setRecoveryBannerDismissed(true);
   }, [demoMode, refreshTransfers, setTransfers]);
 
+  const cancelAllTransfersAction = useCallback(async () => {
+    if (demoMode) {
+      let count = 0;
+      const now = Math.floor(Date.now() / 1000);
+      setTransfers(
+        transfersRef.current.map((t) => {
+          if (
+            t.state === "queued" ||
+            t.state === "staging" ||
+            t.state === "uploading" ||
+            t.state === "paused" ||
+            t.state === "failed"
+          ) {
+            count += 1;
+            return {
+              ...t,
+              state: "cancelled",
+              errorMessage: null,
+              updatedAt: now,
+            };
+          }
+          return t;
+        })
+      );
+      setTransferSpeeds({});
+      return count;
+    }
+    const cancelled = await cancelAllTransfers();
+    setTransferSpeeds({});
+    await refreshTransfers();
+    return cancelled;
+  }, [demoMode, refreshTransfers, setTransfers]);
+
+  const retryAllFailedTransfersAction = useCallback(async () => {
+    if (demoMode) {
+      let count = 0;
+      setTransfers(
+        transfersRef.current.map((t) => {
+          if (t.state === "failed") {
+            count += 1;
+            return { ...t, state: "queued", errorMessage: null };
+          }
+          return t;
+        })
+      );
+      return count;
+    }
+    const retried = await retryAllFailedTransfers();
+    await refreshTransfers();
+    return retried;
+  }, [demoMode, refreshTransfers, setTransfers]);
+
   const clearCompletedTransfersAction = useCallback(async () => {
     if (demoMode) {
       const before = transfersRef.current.length;
@@ -2186,6 +2264,18 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       return before - next.length;
     }
     const removed = await clearCompletedTransfers();
+    await refreshTransfers();
+    return removed;
+  }, [demoMode, refreshTransfers, setTransfers]);
+
+  const clearCancelledTransfersAction = useCallback(async () => {
+    if (demoMode) {
+      const before = transfersRef.current.length;
+      const next = transfersRef.current.filter((t) => t.state !== "cancelled");
+      setTransfers(next);
+      return before - next.length;
+    }
+    const removed = await clearCancelledTransfers();
     await refreshTransfers();
     return removed;
   }, [demoMode, refreshTransfers, setTransfers]);
@@ -2290,6 +2380,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       saveSettingsAction,
       toggleSkipDuplicatesAction,
       startUploadAction,
+      uploadAllVisibleAction,
       clearUploadError,
       dismissRecoveryBanner,
       pauseTransferAction,
@@ -2298,7 +2389,10 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       cancelTransferAction,
       pauseAllTransfersAction,
       resumeAllTransfersAction,
+      cancelAllTransfersAction,
+      retryAllFailedTransfersAction,
       clearCompletedTransfersAction,
+      clearCancelledTransfersAction,
       refreshAuthStatus,
       refreshDestinations,
       refreshTransfers,
@@ -2390,6 +2484,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       saveSettingsAction,
       toggleSkipDuplicatesAction,
       startUploadAction,
+      uploadAllVisibleAction,
       clearUploadError,
       dismissRecoveryBanner,
       pauseTransferAction,
@@ -2398,7 +2493,10 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       cancelTransferAction,
       pauseAllTransfersAction,
       resumeAllTransfersAction,
+      cancelAllTransfersAction,
+      retryAllFailedTransfersAction,
       clearCompletedTransfersAction,
+      clearCancelledTransfersAction,
       refreshAuthStatus,
       refreshDestinations,
       refreshTransfers,

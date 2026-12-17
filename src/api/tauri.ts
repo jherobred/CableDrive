@@ -302,8 +302,24 @@ export async function resumeAllTransfers(): Promise<void> {
   });
 }
 
+export async function cancelAllTransfers(): Promise<number> {
+  return invokeOrFallback("cancel_all_transfers", undefined, () => {
+    throw browserPreviewError();
+  });
+}
+
+export async function retryAllFailedTransfers(): Promise<number> {
+  return invokeOrFallback("retry_all_failed_transfers", undefined, () => {
+    throw browserPreviewError();
+  });
+}
+
 export async function clearCompletedTransfers(): Promise<number> {
   return invokeOrFallback("clear_completed_transfers", undefined, () => 0);
+}
+
+export async function clearCancelledTransfers(): Promise<number> {
+  return invokeOrFallback("clear_cancelled_transfers", undefined, () => 0);
 }
 
 export async function getSettings(): Promise<AppSettings> {

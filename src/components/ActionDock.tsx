@@ -6,6 +6,8 @@ import { AlertIcon, ChevronDownIcon, ChevronUpIcon, UploadIcon } from "./Icons";
 export interface ActionDockProps {
   selectedCount: number;
   selectedBytes: number;
+  visibleMediaCount?: number;
+  visibleMediaBytes?: number;
   destinations: Destination[];
   activeDestinationId: string | null;
   skipDuplicates: boolean;
@@ -16,11 +18,13 @@ export interface ActionDockProps {
   queueOpen: boolean;
   uploading?: boolean;
   onClearSelection: () => void;
+  onSelectAllVisible?: () => void;
   onSelectDestination: (id: string) => void;
   onToggleSkipDuplicates: (skip: boolean) => void;
   onToggleDeleteAfterUpload?: (deleteAfterUpload: boolean) => void;
   onToggleQueue: () => void;
   onStartUpload: () => void | Promise<unknown>;
+  onUploadAllVisible?: () => void | Promise<unknown>;
   onRequireAuth: () => void;
 }
 
@@ -36,6 +40,8 @@ function isActiveTransfer(task: TransferTask): boolean {
 export function ActionDock({
   selectedCount,
   selectedBytes,
+  visibleMediaCount = 0,
+  visibleMediaBytes = 0,
   destinations,
   activeDestinationId,
   skipDuplicates,
@@ -46,14 +52,18 @@ export function ActionDock({
   queueOpen,
   uploading = false,
   onClearSelection,
+  onSelectAllVisible,
   onSelectDestination,
   onToggleSkipDuplicates,
   onToggleDeleteAfterUpload,
   onToggleQueue,
   onStartUpload,
+  onUploadAllVisible,
   onRequireAuth,
 }: ActionDockProps) {
-  const [confirmMoveOpen, setConfirmMoveOpen] = useState(false);
+  const [confirmMoveMode, setConfirmMoveMode] = useState<
+    null | "selected" | "all"
+  >(null);
 
   const queueTransfers = transfers.filter((task) => task.state !== "cancelled");
   const activeTransfersCount = queueTransfers.filter(isActiveTransfer).length;
@@ -61,27 +71,37 @@ export function ActionDock({
   const activeDestination =
     destinations.find((dest) => dest.id === activeDestinationId) ?? null;
   const hasDestination = Boolean(activeDestination);
+  const canUploadAll =
+    activeView === "phone" &&
+    !hasSelection &&
+    visibleMediaCount > 0 &&
+    Boolean(onUploadAllVisible);
   const uploadDisabled = !hasSelection || !hasDestination || uploading;
+  const uploadAllDisabled = !canUploadAll || !hasDestination || uploading;
 
   useEffect(() => {
-    if (!confirmMoveOpen) {
+    if (!confirmMoveMode) {
       return;
     }
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        setConfirmMoveOpen(false);
+        setConfirmMoveMode(null);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [confirmMoveOpen]);
+  }, [confirmMoveMode]);
 
   useEffect(() => {
-    if (!hasSelection || !deleteAfterUpload) {
-      setConfirmMoveOpen(false);
+    if (!deleteAfterUpload) {
+      setConfirmMoveMode(null);
+    } else if (confirmMoveMode === "selected" && !hasSelection) {
+      setConfirmMoveMode(null);
+    } else if (confirmMoveMode === "all" && visibleMediaCount === 0) {
+      setConfirmMoveMode(null);
     }
-  }, [deleteAfterUpload, hasSelection]);
+  }, [confirmMoveMode, deleteAfterUpload, hasSelection, visibleMediaCount]);
 
   let disabledReason: string | undefined;
   if (!hasSelection && !hasDestination) {
@@ -101,20 +121,44 @@ export function ActionDock({
       return;
     }
     if (deleteAfterUpload) {
-      setConfirmMoveOpen(true);
+      setConfirmMoveMode("selected");
       return;
     }
     void onStartUpload();
   }
 
+  function handleUploadAllClick() {
+    if (uploadAllDisabled || !onUploadAllVisible) {
+      return;
+    }
+    if (!authStatus.signedIn) {
+      onRequireAuth();
+      return;
+    }
+    if (deleteAfterUpload) {
+      setConfirmMoveMode("all");
+      return;
+    }
+    void onUploadAllVisible();
+  }
+
   function handleConfirmMoveUpload() {
-    setConfirmMoveOpen(false);
-    void onStartUpload();
+    const mode = confirmMoveMode;
+    setConfirmMoveMode(null);
+    if (mode === "all") {
+      void onUploadAllVisible?.();
+    } else {
+      void onStartUpload();
+    }
   }
 
   const destinationDisplayName = activeDestination
     ? activeDestination.customLabel || activeDestination.driveName
     : "Google Drive";
+  const confirmCount =
+    confirmMoveMode === "all" ? visibleMediaCount : selectedCount;
+  const confirmBytes =
+    confirmMoveMode === "all" ? visibleMediaBytes : selectedBytes;
 
   return (
     <>
@@ -143,11 +187,25 @@ export function ActionDock({
             </button>
           </>
         ) : (
-          <span className="text-[var(--text-secondary)]">
-            {activeView === "drive"
-              ? "Browsing Google Drive folder"
-              : "No media selected"}
-          </span>
+          <>
+            <span className="text-[var(--text-secondary)]">
+              {activeView === "drive"
+                ? "Browsing Google Drive folder"
+                : "No media selected"}
+            </span>
+            {activeView === "phone" &&
+              visibleMediaCount > 0 &&
+              onSelectAllVisible && (
+                <button
+                  type="button"
+                  onClick={onSelectAllVisible}
+                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]"
+                >
+                  Select All (
+                  <span className="tabular-nums">{visibleMediaCount}</span>)
+                </button>
+              )}
+          </>
         )}
       </div>
 
@@ -221,7 +279,7 @@ export function ActionDock({
 
       {/* Right: Queue toggle & primary Upload button */}
       <div className="flex items-center gap-2.5">
-        {disabledReason && (
+        {disabledReason && !canUploadAll && (
           <span className="hidden text-[11px] text-[var(--text-secondary)] lg:inline">
             {!hasSelection ? "Select media" : "Select Drive folder"}
           </span>
@@ -256,26 +314,57 @@ export function ActionDock({
           )}
         </button>
 
-        <button
-          type="button"
-          disabled={uploadDisabled}
-          title={disabledReason}
-          onClick={handleUploadClick}
-          className="inline-flex h-9 items-center gap-2 rounded-md border border-[var(--accent)] bg-[var(--accent-hover)] px-4 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:bg-[color-mix(in_srgb,var(--accent-hover)_85%,var(--bg-canvas))] disabled:border-[var(--border-subtle)] disabled:bg-[var(--bg-elevated)] disabled:text-[var(--text-secondary)]"
-        >
-          <UploadIcon className="h-3.5 w-3.5" />
-          <span>
-            {uploading
-              ? "Starting..."
-              : deleteAfterUpload
-                ? "Upload & Remove"
-                : "Upload to Drive"}
-          </span>
-        </button>
+        {canUploadAll ? (
+          <button
+            type="button"
+            disabled={uploadAllDisabled}
+            title={
+              !hasDestination
+                ? "Select or paste a Google Drive folder first."
+                : undefined
+            }
+            onClick={handleUploadAllClick}
+            className="inline-flex h-9 items-center gap-2 rounded-md border border-[var(--accent)] bg-[var(--accent-hover)] px-4 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:bg-[color-mix(in_srgb,var(--accent-hover)_85%,var(--bg-canvas))] disabled:border-[var(--border-subtle)] disabled:bg-[var(--bg-elevated)] disabled:text-[var(--text-secondary)]"
+          >
+            <UploadIcon className="h-3.5 w-3.5" />
+            <span>
+              {uploading ? (
+                "Starting..."
+              ) : deleteAfterUpload ? (
+                <>
+                  Upload & Remove All (
+                  <span className="tabular-nums">{visibleMediaCount}</span>)
+                </>
+              ) : (
+                <>
+                  Upload All (
+                  <span className="tabular-nums">{visibleMediaCount}</span>)
+                </>
+              )}
+            </span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={uploadDisabled}
+            title={disabledReason}
+            onClick={handleUploadClick}
+            className="inline-flex h-9 items-center gap-2 rounded-md border border-[var(--accent)] bg-[var(--accent-hover)] px-4 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:bg-[color-mix(in_srgb,var(--accent-hover)_85%,var(--bg-canvas))] disabled:border-[var(--border-subtle)] disabled:bg-[var(--bg-elevated)] disabled:text-[var(--text-secondary)]"
+          >
+            <UploadIcon className="h-3.5 w-3.5" />
+            <span>
+              {uploading
+                ? "Starting..."
+                : deleteAfterUpload
+                  ? "Upload & Remove"
+                  : "Upload to Drive"}
+            </span>
+          </button>
+        )}
       </div>
     </footer>
 
-    {confirmMoveOpen && (
+    {confirmMoveMode && (
       <div
         role="dialog"
         aria-modal="true"
@@ -283,7 +372,7 @@ export function ActionDock({
         className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0F12]/80 p-4"
         onClick={(e) => {
           if (e.target === e.currentTarget) {
-            setConfirmMoveOpen(false);
+            setConfirmMoveMode(null);
           }
         }}
       >
@@ -301,11 +390,11 @@ export function ActionDock({
               </h2>
               <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
                 <span className="tabular-nums font-semibold text-[var(--text-primary)]">
-                  {selectedCount}
+                  {confirmCount}
                 </span>{" "}
-                {selectedCount === 1 ? "file" : "files"} (
+                {confirmCount === 1 ? "file" : "files"} (
                 <span className="tabular-nums font-medium text-[var(--text-primary)]">
-                  {formatBytes(selectedBytes)}
+                  {formatBytes(confirmBytes)}
                 </span>
                 ) will be uploaded to{" "}
                 <span className="font-medium text-[var(--text-primary)]">
@@ -320,7 +409,7 @@ export function ActionDock({
           <div className="mt-5 flex items-center justify-end gap-2">
             <button
               type="button"
-              onClick={() => setConfirmMoveOpen(false)}
+              onClick={() => setConfirmMoveMode(null)}
               className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]"
             >
               Cancel

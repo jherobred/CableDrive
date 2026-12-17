@@ -3,7 +3,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::drive::{client, oauth};
@@ -14,8 +14,15 @@ use crate::models::{
 };
 use crate::storage;
 use crate::transfer::manager::available_disk_bytes;
+use crate::tray::TrayController;
 use crate::updater;
 use crate::{parse_thumb_protocol_path, thumb_url, AppState};
+
+fn sync_tray_active_count(app: &AppHandle, state: &AppState) {
+    if let Some(tray_ctrl) = app.try_state::<TrayController>() {
+        tray_ctrl.update_active_count(state.transfer_manager.active_count());
+    }
+}
 
 fn normalize_optional_string(value: Option<String>) -> Option<String> {
     value
@@ -453,6 +460,7 @@ pub fn list_transfers(state: State<'_, AppState>) -> Result<Vec<TransferTask>, S
 
 #[tauri::command]
 pub async fn enqueue_transfers(
+    app: AppHandle,
     state: State<'_, AppState>,
     items: Vec<MediaItem>,
     destination_id: String,
@@ -463,7 +471,7 @@ pub async fn enqueue_transfers(
         .db
         .get_destination(&destination_id)?
         .ok_or_else(|| format!("Destination not found: {destination_id}"))?;
-    state
+    let created = state
         .transfer_manager
         .enqueue_batch(
             items,
@@ -471,42 +479,103 @@ pub async fn enqueue_transfers(
             skip_duplicates,
             delete_after_upload.unwrap_or(false),
         )
-        .await
+        .await?;
+    sync_tray_active_count(&app, &state);
+    Ok(created)
 }
 
 #[tauri::command]
-pub async fn pause_transfer(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
-    state.transfer_manager.pause_task(&task_id).await
+pub async fn pause_transfer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<(), String> {
+    state.transfer_manager.pause_task(&task_id).await?;
+    sync_tray_active_count(&app, &state);
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn resume_transfer(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
-    state.transfer_manager.resume_task(&task_id).await
+pub async fn resume_transfer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<(), String> {
+    state.transfer_manager.resume_task(&task_id).await?;
+    sync_tray_active_count(&app, &state);
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn retry_transfer(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
-    state.transfer_manager.retry_task(&task_id).await
+pub async fn retry_transfer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<(), String> {
+    state.transfer_manager.retry_task(&task_id).await?;
+    sync_tray_active_count(&app, &state);
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn cancel_transfer(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
-    state.transfer_manager.cancel_task(&task_id).await
+pub async fn cancel_transfer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<(), String> {
+    state.transfer_manager.cancel_task(&task_id).await?;
+    sync_tray_active_count(&app, &state);
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn pause_all_transfers(state: State<'_, AppState>) -> Result<(), String> {
-    state.transfer_manager.pause_all().await
+pub async fn pause_all_transfers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.transfer_manager.pause_all().await?;
+    sync_tray_active_count(&app, &state);
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn resume_all_transfers(state: State<'_, AppState>) -> Result<(), String> {
-    state.transfer_manager.resume_all().await
+pub async fn resume_all_transfers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.transfer_manager.resume_all().await?;
+    sync_tray_active_count(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cancel_all_transfers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let count = state.transfer_manager.cancel_all().await?;
+    sync_tray_active_count(&app, &state);
+    Ok(count)
+}
+
+#[tauri::command]
+pub async fn retry_all_failed_transfers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let count = state.transfer_manager.retry_all_failed().await?;
+    sync_tray_active_count(&app, &state);
+    Ok(count)
 }
 
 #[tauri::command]
 pub fn clear_completed_transfers(state: State<'_, AppState>) -> Result<usize, String> {
     state.db.clear_completed_transfers()
+}
+
+#[tauri::command]
+pub fn clear_cancelled_transfers(state: State<'_, AppState>) -> Result<usize, String> {
+    state.db.clear_cancelled_transfers()
 }
 
 #[tauri::command]
