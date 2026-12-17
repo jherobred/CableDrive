@@ -1,6 +1,6 @@
 [package]
 name = "cabledrive"
-version = "0.2.1"
+version = "0.2.2"
 description = "Android USB media browser, built-in Google Drive viewer, and resumable Drive uploader"
 authors = ["Jhems Robert B. Reduta"]
 edition = "2021"
