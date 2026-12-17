@@ -62,7 +62,8 @@ impl Database {
                  error_message TEXT,
                  created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL,
-                 delete_after_upload INTEGER NOT NULL DEFAULT 0
+                 delete_after_upload INTEGER NOT NULL DEFAULT 0,
+                 media_modified_epoch INTEGER
              );
              CREATE INDEX IF NOT EXISTS idx_transfer_tasks_state ON transfer_tasks(state);
              CREATE INDEX IF NOT EXISTS idx_transfer_tasks_created_at ON transfer_tasks(created_at DESC);
@@ -89,6 +90,13 @@ impl Database {
                 [],
             )
             .map_err(|e| format!("failed to migrate transfer_tasks.delete_after_upload: {e}"))?;
+        }
+        if !col_names.iter().any(|name| name == "media_modified_epoch") {
+            conn.execute(
+                "ALTER TABLE transfer_tasks ADD COLUMN media_modified_epoch INTEGER",
+                [],
+            )
+            .map_err(|e| format!("failed to migrate transfer_tasks.media_modified_epoch: {e}"))?;
         }
 
         Ok(Self {
@@ -222,8 +230,8 @@ impl Database {
             "INSERT INTO transfer_tasks (
                  id, device_serial, transport, device_path, filename, mime_type, total_bytes,
                  staged_path, destination_folder_id, destination_name, session_uri, bytes_uploaded,
-                 drive_file_id, state, error_message, created_at, updated_at, delete_after_upload
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                 drive_file_id, state, error_message, created_at, updated_at, delete_after_upload, media_modified_epoch
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 task.id,
                 task.device_serial,
@@ -243,6 +251,7 @@ impl Database {
                 task.created_at,
                 task.updated_at,
                 bool_to_i64(task.delete_after_upload),
+                task.media_modified_epoch,
             ],
         )
         .map_err(|e| format!("failed to insert transfer {}: {e}", task.id))?;
@@ -263,8 +272,8 @@ impl Database {
                     "INSERT INTO transfer_tasks (
                          id, device_serial, transport, device_path, filename, mime_type, total_bytes,
                          staged_path, destination_folder_id, destination_name, session_uri, bytes_uploaded,
-                         drive_file_id, state, error_message, created_at, updated_at, delete_after_upload
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                         drive_file_id, state, error_message, created_at, updated_at, delete_after_upload, media_modified_epoch
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 )
                 .map_err(|e| format!("failed to prepare batch insert transfer query: {e}"))?;
 
@@ -290,6 +299,7 @@ impl Database {
                     task.created_at,
                     task.updated_at,
                     bool_to_i64(task.delete_after_upload),
+                    task.media_modified_epoch,
                 ])
                 .map_err(|e| format!("failed to insert transfer {}: {e}", task.id))?;
             }
@@ -399,7 +409,7 @@ impl Database {
                 .prepare(
                     "SELECT id, device_serial, transport, device_path, filename, mime_type, total_bytes,
                             staged_path, destination_folder_id, destination_name, session_uri, bytes_uploaded,
-                            drive_file_id, state, error_message, created_at, updated_at, delete_after_upload
+                            drive_file_id, state, error_message, created_at, updated_at, delete_after_upload, media_modified_epoch
                      FROM transfer_tasks
                      WHERE state = ?1
                      ORDER BY created_at ASC, rowid ASC",
@@ -440,7 +450,7 @@ impl Database {
             .prepare(
                 "SELECT id, device_serial, transport, device_path, filename, mime_type, total_bytes,
                         staged_path, destination_folder_id, destination_name, session_uri, bytes_uploaded,
-                        drive_file_id, state, error_message, created_at, updated_at, delete_after_upload
+                        drive_file_id, state, error_message, created_at, updated_at, delete_after_upload, media_modified_epoch
                  FROM transfer_tasks
                  ORDER BY created_at DESC",
             )
@@ -462,7 +472,7 @@ impl Database {
         conn.query_row(
             "SELECT id, device_serial, transport, device_path, filename, mime_type, total_bytes,
                     staged_path, destination_folder_id, destination_name, session_uri, bytes_uploaded,
-                    drive_file_id, state, error_message, created_at, updated_at, delete_after_upload
+                    drive_file_id, state, error_message, created_at, updated_at, delete_after_upload, media_modified_epoch
              FROM transfer_tasks
              WHERE id = ?1",
             params![id],
@@ -750,6 +760,7 @@ fn row_to_transfer(row: &Row<'_>) -> rusqlite::Result<TransferTask> {
         state: state_from_str(&state_raw, 13)?,
         error_message: row.get(14)?,
         delete_after_upload: row.get::<_, i64>(17)? != 0,
+        media_modified_epoch: row.get(18)?,
         created_at: row.get(15)?,
         updated_at: row.get(16)?,
     })
@@ -797,6 +808,7 @@ mod tests {
             state,
             error_message: None,
             delete_after_upload: false,
+            media_modified_epoch: None,
             created_at,
             updated_at: created_at,
         }

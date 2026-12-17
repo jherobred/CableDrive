@@ -410,6 +410,30 @@ impl DeviceManager {
         device_path: &str,
         dest_path: &Path,
     ) -> Result<(), String> {
+        self.pull_file_with_priority(device_serial, transport, device_path, dest_path, false)
+            .await
+    }
+
+    /// Thumbnail pulls: over MTP they yield to transfer pulls on the shared WPD thread.
+    pub async fn pull_file_background(
+        &self,
+        device_serial: &str,
+        transport: TransportMode,
+        device_path: &str,
+        dest_path: &Path,
+    ) -> Result<(), String> {
+        self.pull_file_with_priority(device_serial, transport, device_path, dest_path, true)
+            .await
+    }
+
+    async fn pull_file_with_priority(
+        &self,
+        device_serial: &str,
+        transport: TransportMode,
+        device_path: &str,
+        dest_path: &Path,
+        background: bool,
+    ) -> Result<(), String> {
         match transport {
             TransportMode::Adb => {
                 let adb = self
@@ -419,7 +443,9 @@ impl DeviceManager {
             }
             TransportMode::Mtp => {
                 let pnp_id = self.resolve_mtp_pnp_id(device_serial).await?;
-                self.wpd.pull_file(&pnp_id, device_path, dest_path).await
+                self.wpd
+                    .pull_file(&pnp_id, device_path, dest_path, background)
+                    .await
             }
         }
     }

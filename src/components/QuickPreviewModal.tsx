@@ -875,7 +875,7 @@ export function QuickPreviewModal<
 
               <div>
                 <dt className="text-[#9AA3B2]">
-                  {phoneItem ? "Captured" : "Modified"}
+                  {phoneItem ? "Captured" : "Drive date (sort order)"}
                 </dt>
                 <dd className="mt-0.5 font-medium text-[#F3F5F8]">
                   {formatDateTime(item.modifiedEpoch)}

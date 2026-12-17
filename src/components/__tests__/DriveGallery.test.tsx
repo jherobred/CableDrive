@@ -222,8 +222,10 @@ describe("DriveGallery and Google Drive preview", () => {
     );
     expect(onOpenPreview).toHaveBeenCalledWith(video);
 
-    await user.click(screen.getByRole("button", { name: "Load more media" }));
-    expect(onLoadMore).toHaveBeenCalledTimes(1);
+    expect(
+      screen.queryByRole("button", { name: "Load more media" })
+    ).not.toBeInTheDocument();
+    expect(onLoadMore).toHaveBeenCalled();
   });
 
   it("streams Google Drive videos in QuickPreviewModal with details sidebar open and transcode fallback", async () => {

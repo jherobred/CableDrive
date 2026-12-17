@@ -374,6 +374,15 @@ export function DriveGallery({
     overscan: 3,
   });
 
+  // Continuous loading: fetch the next Drive page as the last rows come into view.
+  const virtualRows = virtualizer.getVirtualItems();
+  const lastVisibleRow = virtualRows[virtualRows.length - 1]?.index ?? -1;
+  useEffect(() => {
+    if (hasMore && !loadingMore && lastVisibleRow >= rows.length - 3) {
+      onLoadMore();
+    }
+  }, [hasMore, loadingMore, lastVisibleRow, rows.length, onLoadMore]);
+
   const focusFlatIndex = useCallback(
     (targetFlatIndex: number) => {
       const pos = tilePositionByFlatIndex.get(targetFlatIndex);
@@ -862,17 +871,10 @@ export function DriveGallery({
             })}
           </div>
 
-          {hasMore && (
-            <div className="mt-4 flex justify-center">
-              <button
-                type="button"
-                disabled={loadingMore}
-                onClick={onLoadMore}
-                className="rounded-md border border-[#262B36] bg-[#1C2028] px-4 py-2 text-xs font-medium text-[#F3F5F8] transition-colors hover:border-[#3B82F6] disabled:opacity-50"
-              >
-                {loadingMore ? "Loading more..." : "Load more media"}
-              </button>
-            </div>
+          {loadingMore && (
+            <p className="mt-4 text-center text-xs text-[#9AA3B2]" role="status">
+              Loading more...
+            </p>
           )}
         </div>
       )}

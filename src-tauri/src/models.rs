@@ -124,6 +124,9 @@ pub struct TransferTask {
     pub error_message: Option<String>,
     #[serde(default)]
     pub delete_after_upload: bool,
+    /// Phone file date (unix seconds), sent to Drive as `modifiedTime` so the Drive tab sorts by media date.
+    #[serde(default)]
+    pub media_modified_epoch: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -311,6 +314,7 @@ mod tests {
             state: TransferState::Uploading,
             error_message: None,
             delete_after_upload: true,
+            media_modified_epoch: None,
             created_at: 1_760_000_001,
             updated_at: 1_760_000_002,
         };

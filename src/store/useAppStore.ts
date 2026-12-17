@@ -1438,7 +1438,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
             prev[itemId] === url ? prev : { ...prev, [itemId]: url }
           );
         })
-        .catch(() => {
+        .catch((err: unknown) => {
           if (epoch !== thumbEpochRef.current) {
             return;
           }
@@ -1446,6 +1446,23 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           setThumbnailUrls((prev) =>
             prev[itemId] === null ? prev : { ...prev, [itemId]: null }
           );
+          // Backend defers MTP full-file thumbnail pulls while uploads use the phone: retry later.
+          if (String(err).includes("while uploads are using the phone")) {
+            setTimeout(() => {
+              if (epoch !== thumbEpochRef.current) {
+                return;
+              }
+              delete thumbUrlsRef.current[itemId];
+              setThumbnailUrls((prev) => {
+                if (prev[itemId] !== null) {
+                  return prev;
+                }
+                const next = { ...prev };
+                delete next[itemId];
+                return next;
+              });
+            }, 30_000);
+          }
         })
         .finally(() => {
           thumbInFlightRef.current.delete(itemId);
@@ -1604,7 +1621,8 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       !activeDestination ||
       !driveNextPageToken ||
       driveLoading ||
-      driveLoadingMore
+      driveLoadingMore ||
+      driveError // stop continuous loading after a failed page until Refresh
     ) {
       return;
     }
@@ -1618,6 +1636,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     authStatus.signedIn,
     demoMode,
     driveLoading,
+    driveError,
     driveLoadingMore,
     driveNextPageToken,
     loadDriveFolderPage,

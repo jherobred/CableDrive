@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncRead;
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::drive::client::{find_duplicate_in_folder, verify_uploaded_file, GOOGLE_API_BASE};
 use crate::drive::oauth::{
@@ -120,6 +120,8 @@ pub type MediaDeletedCallback = Arc<dyn Fn(PhoneMediaDeletedEvent) + Send + Sync
 type DiskFreeProvider = Arc<dyn Fn(&Path) -> Result<u64, String> + Send + Sync>;
 
 struct TaskEntry {
+    /// Queue position: upload slots are handed out in ticket order.
+    ticket: u64,
     ctrl: AtomicU8,
     bulk_handled: AtomicBool,
     finished: AtomicBool,
@@ -128,8 +130,9 @@ struct TaskEntry {
 }
 
 impl TaskEntry {
-    fn new() -> Self {
+    fn new(ticket: u64) -> Self {
         Self {
+            ticket,
             ctrl: AtomicU8::new(CTRL_RUN),
             bulk_handled: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -193,6 +196,7 @@ struct TaskEntryGuard {
 
 impl Drop for TaskEntryGuard {
     fn drop(&mut self) {
+        self.manager.leave_queue(self.entry.ticket);
         self.entry.finished.store(true, Ordering::SeqCst);
         if let Ok(mut map) = self.manager.controls.lock() {
             if let Some(current) = map.get(&self.task_id) {
@@ -202,6 +206,28 @@ impl Drop for TaskEntryGuard {
             }
         }
         self.entry.done_notify.notify_waiters();
+    }
+}
+
+/// FIFO upload slots. Tokio's semaphore serves waiters in first-poll order, which is
+/// random across 1000+ spawned tasks, so slots are handed out by ticket instead.
+#[derive(Default)]
+struct UploadQueue {
+    next_ticket: u64,
+    waiting: BTreeSet<u64>,
+    running: usize,
+}
+
+struct UploadSlot {
+    manager: Arc<TransferManager>,
+}
+
+impl Drop for UploadSlot {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.manager.upload_queue.lock() {
+            q.running = q.running.saturating_sub(1);
+        }
+        self.manager.upload_queue_notify.notify_waiters();
     }
 }
 
@@ -279,7 +305,8 @@ pub struct TransferManager {
     usb_pull_lock: Arc<AsyncMutex<()>>,
     auth_refresh_lock: AsyncMutex<()>,
     controls: Mutex<HashMap<String, Arc<TaskEntry>>>,
-    semaphore: Mutex<(u8, Arc<Semaphore>)>,
+    upload_queue: Mutex<UploadQueue>,
+    upload_queue_notify: Notify,
     on_progress: ProgressCallback,
     on_notify: NotifyCallback,
     on_media_deleted: MediaDeletedCallback,
@@ -353,10 +380,6 @@ impl TransferManager {
         backoff_base_ms: u64,
         disk_free_fn: DiskFreeProvider,
     ) -> Arc<Self> {
-        let max_conc = db
-            .load_settings()
-            .map(|s| s.max_concurrency.clamp(1, 3))
-            .unwrap_or(2);
         Arc::new(Self {
             db,
             tokens_path,
@@ -369,7 +392,8 @@ impl TransferManager {
             usb_pull_lock: Arc::new(AsyncMutex::new(())),
             auth_refresh_lock: AsyncMutex::new(()),
             controls: Mutex::new(HashMap::new()),
-            semaphore: Mutex::new((max_conc, Arc::new(Semaphore::new(max_conc as usize)))),
+            upload_queue: Mutex::new(UploadQueue::default()),
+            upload_queue_notify: Notify::new(),
             on_progress,
             on_notify,
             on_media_deleted,
@@ -420,10 +444,11 @@ impl TransferManager {
                 state: TransferState::Queued,
                 error_message: None,
                 delete_after_upload,
+                media_modified_epoch: (item.modified_epoch > 0).then_some(item.modified_epoch),
                 created_at: now,
                 updated_at: now,
             };
-            let entry = Arc::new(TaskEntry::new());
+            let entry = self.new_entry();
             entries.push((task.id.clone(), entry));
             created.push(task);
         }
@@ -432,7 +457,12 @@ impl TransferManager {
             return Ok(Vec::new());
         }
 
-        self.db.insert_transfers_batch(&created)?;
+        if let Err(e) = self.db.insert_transfers_batch(&created) {
+            for (_, entry) in &entries {
+                self.leave_queue(entry.ticket);
+            }
+            return Err(e);
+        }
 
         {
             let mut map = self
@@ -704,7 +734,7 @@ impl TransferManager {
                 .lock()
                 .map_err(|e| format!("controls lock poisoned: {e}"))?;
             for task in tasks {
-                let entry = Arc::new(TaskEntry::new());
+                let entry = self.new_entry();
                 map.insert(task.id.clone(), Arc::clone(&entry));
                 spawned.push((task.id, entry));
             }
@@ -739,7 +769,7 @@ impl TransferManager {
                 .lock()
                 .map_err(|e| format!("controls lock poisoned: {e}"))?;
             for task in tasks {
-                let entry = Arc::new(TaskEntry::new());
+                let entry = self.new_entry();
                 map.insert(task.id.clone(), Arc::clone(&entry));
                 spawned.push((task.id, entry));
             }
@@ -788,7 +818,7 @@ impl TransferManager {
         task: &TransferTask,
         skip_duplicates: bool,
     ) -> Result<(), String> {
-        let entry = Arc::new(TaskEntry::new());
+        let entry = self.new_entry();
         {
             let mut map = self
                 .controls
@@ -805,7 +835,8 @@ impl TransferManager {
             task.staged_path.as_deref(),
             None,
             None,
-        )?;
+        )
+        .inspect_err(|_| self.leave_queue(entry.ticket))?;
         self.emit_progress(TransferProgressEvent {
             task_id: task.id.clone(),
             state: TransferState::Queued,
@@ -826,20 +857,65 @@ impl TransferManager {
         Ok(())
     }
 
-    fn acquire_semaphore(&self) -> Arc<Semaphore> {
-        let desired = self
+    fn new_entry(&self) -> Arc<TaskEntry> {
+        let mut q = self.upload_queue.lock().expect("upload queue mutex poisoned");
+        let ticket = q.next_ticket;
+        q.next_ticket += 1;
+        q.waiting.insert(ticket);
+        Arc::new(TaskEntry::new(ticket))
+    }
+
+    fn leave_queue(&self, ticket: u64) {
+        let removed = self
+            .upload_queue
+            .lock()
+            .map(|mut q| q.waiting.remove(&ticket))
+            .unwrap_or(false);
+        if removed {
+            self.upload_queue_notify.notify_waiters();
+        }
+    }
+
+    fn try_take_slot(&self, ticket: u64) -> bool {
+        let is_head = self
+            .upload_queue
+            .lock()
+            .map(|q| q.waiting.first() == Some(&ticket))
+            .unwrap_or(false);
+        if !is_head {
+            return false;
+        }
+        let max = self
             .db
             .load_settings()
             .map(|s| s.max_concurrency.clamp(1, 3))
-            .unwrap_or(2);
-        let mut guard = self
-            .semaphore
-            .lock()
-            .expect("transfer semaphore mutex poisoned");
-        if guard.0 != desired && guard.1.available_permits() == guard.0 as usize {
-            *guard = (desired, Arc::new(Semaphore::new(desired as usize)));
+            .unwrap_or(2) as usize;
+        let mut q = self.upload_queue.lock().expect("upload queue mutex poisoned");
+        if q.waiting.first() != Some(&ticket) || q.running >= max {
+            return false;
         }
-        Arc::clone(&guard.1)
+        q.waiting.remove(&ticket);
+        q.running += 1;
+        true
+    }
+
+    /// Waits until this task is first in line and a slot is free. `None` if paused/cancelled first.
+    async fn take_upload_slot(self: &Arc<Self>, entry: &TaskEntry) -> Option<UploadSlot> {
+        loop {
+            let notified = self.upload_queue_notify.notified();
+            if self.try_take_slot(entry.ticket) {
+                // The next ticket may also fit in a free slot.
+                self.upload_queue_notify.notify_waiters();
+                return Some(UploadSlot {
+                    manager: Arc::clone(self),
+                });
+            }
+            tokio::select! {
+                biased;
+                _ = entry.wait_control_stop() => return None,
+                _ = notified => {}
+            }
+        }
     }
 
     async fn run_task(self: Arc<Self>, task_id: String, entry: Arc<TaskEntry>, skip_duplicates: bool) {
@@ -856,19 +932,11 @@ impl TransferManager {
             return;
         }
 
-        let sem = self.acquire_semaphore();
-        let _permit = tokio::select! {
-            biased;
-            _ = entry.wait_control_stop() => {
-                if !entry.is_bulk_handled() {
-                    self.handle_early_control(&task_id, entry.control(), None, None, None);
-                }
-                return;
+        let Some(_slot) = self.take_upload_slot(&entry).await else {
+            if !entry.is_bulk_handled() {
+                self.handle_early_control(&task_id, entry.control(), None, None, None);
             }
-            res = sem.acquire_owned() => match res {
-                Ok(permit) => permit,
-                Err(_) => return,
-            }
+            return;
         };
 
         if entry.control() != UploadControl::Run {
@@ -1427,7 +1495,8 @@ impl TransferManager {
             self.http.clone(),
             self.drive_base_url.clone(),
             self.backoff_base_ms,
-        );
+        )
+        .with_modified_epoch(task.media_modified_epoch);
 
         let current_session = Mutex::new(active_session_uri);
         let current_bytes = Mutex::new(active_bytes_uploaded);
@@ -2225,6 +2294,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_upload_slots_are_handed_out_in_queue_order() {
+        let db = Arc::new(Database::open_in_memory().expect("open db"));
+        let tmp = std::env::temp_dir();
+        let mgr = TransferManager::with_drive_base_url(
+            Arc::clone(&db),
+            tmp.join("unused-tokens"),
+            tmp.join("unused-staging"),
+            Arc::new(MockMediaSource::new(vec![])),
+            reqwest::Client::new(),
+            Arc::new(|_| {}),
+            Arc::new(|_, _| {}),
+            "http://127.0.0.1:9".to_string(),
+            10,
+        );
+        let max = db.load_settings().unwrap().max_concurrency.clamp(1, 3) as usize;
+        assert_eq!(max, 2, "test assumes the default of 2 upload slots");
+        let e: Vec<_> = (0..5).map(|_| mgr.new_entry()).collect();
+
+        assert!(!mgr.try_take_slot(e[3].ticket), "later ticket must not jump the line");
+        assert!(mgr.try_take_slot(e[0].ticket));
+        assert!(mgr.try_take_slot(e[1].ticket));
+        assert!(!mgr.try_take_slot(e[2].ticket), "both slots busy");
+
+        drop(UploadSlot { manager: Arc::clone(&mgr) });
+        assert!(mgr.try_take_slot(e[2].ticket));
+
+        drop(UploadSlot { manager: Arc::clone(&mgr) });
+        mgr.leave_queue(e[3].ticket);
+        assert!(mgr.try_take_slot(e[4].ticket), "cancelled ticket must not block the queue");
+    }
+
+    #[tokio::test]
     async fn test_transfer_manager_mtp_low_disk_enqueue_never_calls_pull() {
         let tmp = std::env::temp_dir().join(format!(
             "cabledrive-mgr-lowdisk-{}",
@@ -2416,6 +2517,7 @@ mod tests {
             state: TransferState::Paused,
             error_message: None,
             delete_after_upload: false,
+            media_modified_epoch: None,
             created_at: 1_760_000_000,
             updated_at: 1_760_000_000,
         };
@@ -2474,6 +2576,7 @@ mod tests {
             state: TransferState::Paused,
             error_message: None,
             delete_after_upload: false,
+            media_modified_epoch: None,
             created_at: 1_760_000_000,
             updated_at: 1_760_000_000,
         };
@@ -3277,6 +3380,7 @@ mod tests {
             state: TransferState::Completed,
             error_message: None,
             delete_after_upload: false,
+            media_modified_epoch: None,
             created_at: 1_760_000_000,
             updated_at: 1_760_000_000,
         };

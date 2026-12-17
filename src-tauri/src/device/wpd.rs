@@ -1,7 +1,9 @@
 use std::ffi::c_void;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::NaiveDateTime;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
@@ -36,6 +38,9 @@ const WPD_THUMBNAIL_CHUNK_BYTES: usize = 64 * 1024;
 const WPD_THUMBNAIL_MAX_BYTES: usize = 16 * 1024 * 1024;
 const WPD_ENUM_BATCH_SIZE: usize = 64;
 const WPD_SCAN_BATCH_SIZE: usize = 30;
+/// Thumbnail full-file pulls are refused for this long after a transfer pull or delete,
+/// so a 300 MB video thumbnail fallback cannot sit in front of the upload queue.
+const BACKGROUND_PULL_QUIET: Duration = Duration::from_secs(30);
 const TARGET_MEDIA_FOLDERS: &[&str] = &["dcim", "pictures", "movies", "download"];
 
 enum WpdRequest {
@@ -52,6 +57,7 @@ enum WpdRequest {
         pnp_id: String,
         object_id: String,
         dest_path: PathBuf,
+        background: bool,
         reply: oneshot::Sender<Result<(), String>>,
     },
     DeleteFile {
@@ -144,12 +150,14 @@ impl WpdClient {
         pnp_id: &str,
         object_id: &str,
         dest_path: &Path,
+        background: bool,
     ) -> Result<(), String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_request(WpdRequest::PullFile {
             pnp_id: pnp_id.to_string(),
             object_id: object_id.to_string(),
             dest_path: dest_path.to_path_buf(),
+            background,
             reply: reply_tx,
         })?;
         reply_rx
@@ -308,68 +316,138 @@ fn to_wide(s: &str) -> Vec<u16> {
     wide
 }
 
+fn is_background_request(req: &WpdRequest) -> bool {
+    matches!(
+        req,
+        WpdRequest::ExtractThumbnail { .. }
+            | WpdRequest::PullFile {
+                background: true,
+                ..
+            }
+    )
+}
+
+/// Transfer pulls and deletes run before queued thumbnail work, so gallery thumbnails
+/// cannot stall uploads on this single MTP thread.
 fn run_wpd_sta_worker(rx: mpsc::Receiver<WpdRequest>) {
     let com_guard = ComApartmentGuard::init_sta();
+    let mut foreground: VecDeque<WpdRequest> = VecDeque::new();
+    let mut background: VecDeque<WpdRequest> = VecDeque::new();
+    let mut last_transfer_io: Option<Instant> = None;
 
-    while let Ok(req) = rx.recv() {
-        if let Err(ref init_err) = com_guard {
-            match req {
-                WpdRequest::ListDevices { reply } => {
-                    let _ = reply.send(Err(init_err.clone()));
-                }
-                WpdRequest::ScanMedia { reply, .. } => {
-                    let _ = reply.send(Err(init_err.clone()));
-                }
-                WpdRequest::PullFile { reply, .. } => {
-                    let _ = reply.send(Err(init_err.clone()));
-                }
-                WpdRequest::DeleteFile { reply, .. } => {
-                    let _ = reply.send(Err(init_err.clone()));
-                }
-                WpdRequest::ExtractThumbnail { reply, .. } => {
-                    let _ = reply.send(Err(init_err.clone()));
-                }
+    loop {
+        if foreground.is_empty() && background.is_empty() {
+            match rx.recv() {
+                Ok(req) => enqueue_request(req, &mut foreground, &mut background),
+                Err(_) => break,
             }
-            continue;
+        }
+        while let Ok(req) = rx.try_recv() {
+            enqueue_request(req, &mut foreground, &mut background);
         }
 
+        let req = match foreground.pop_front().or_else(|| background.pop_front()) {
+            Some(req) => req,
+            None => continue,
+        };
+        let is_transfer_io = matches!(
+            req,
+            WpdRequest::PullFile { background: false, .. } | WpdRequest::DeleteFile { .. }
+        );
+
+        let transfers_busy = last_transfer_io.is_some_and(|t| t.elapsed() < BACKGROUND_PULL_QUIET);
+        if transfers_busy {
+            if let WpdRequest::PullFile {
+                background: true,
+                reply,
+                ..
+            } = req
+            {
+                let _ = reply.send(Err(
+                    "Skipped MTP thumbnail pull while uploads are using the phone".to_string(),
+                ));
+                continue;
+            }
+        }
+
+        handle_request(req, &com_guard);
+        if is_transfer_io {
+            last_transfer_io = Some(Instant::now());
+        }
+    }
+}
+
+fn enqueue_request(
+    req: WpdRequest,
+    foreground: &mut VecDeque<WpdRequest>,
+    background: &mut VecDeque<WpdRequest>,
+) {
+    if is_background_request(&req) {
+        background.push_back(req);
+    } else {
+        foreground.push_back(req);
+    }
+}
+
+fn handle_request(req: WpdRequest, com_guard: &Result<ComApartmentGuard, String>) {
+    if let Err(ref init_err) = com_guard {
         match req {
             WpdRequest::ListDevices { reply } => {
-                let _ = reply.send(sta_list_devices());
+                let _ = reply.send(Err(init_err.clone()));
             }
-            WpdRequest::ScanMedia {
-                pnp_id,
-                serial,
-                batch_tx,
-                reply,
-            } => {
-                let res = sta_scan_media(&pnp_id, &serial, |batch, count, folder| {
-                    let _ = batch_tx.send((batch, count, folder.to_string()));
-                });
-                let _ = reply.send(res);
+            WpdRequest::ScanMedia { reply, .. } => {
+                let _ = reply.send(Err(init_err.clone()));
             }
-            WpdRequest::PullFile {
-                pnp_id,
-                object_id,
-                dest_path,
-                reply,
-            } => {
-                let _ = reply.send(sta_pull_file(&pnp_id, &object_id, &dest_path));
+            WpdRequest::PullFile { reply, .. } => {
+                let _ = reply.send(Err(init_err.clone()));
             }
-            WpdRequest::DeleteFile {
-                pnp_id,
-                object_id,
-                reply,
-            } => {
-                let _ = reply.send(sta_delete_file(&pnp_id, &object_id));
+            WpdRequest::DeleteFile { reply, .. } => {
+                let _ = reply.send(Err(init_err.clone()));
             }
-            WpdRequest::ExtractThumbnail {
-                pnp_id,
-                object_id,
-                reply,
-            } => {
-                let _ = reply.send(sta_extract_thumbnail(&pnp_id, &object_id));
+            WpdRequest::ExtractThumbnail { reply, .. } => {
+                let _ = reply.send(Err(init_err.clone()));
             }
+        }
+        return;
+    }
+
+    match req {
+        WpdRequest::ListDevices { reply } => {
+            let _ = reply.send(sta_list_devices());
+        }
+        WpdRequest::ScanMedia {
+            pnp_id,
+            serial,
+            batch_tx,
+            reply,
+        } => {
+            let res = sta_scan_media(&pnp_id, &serial, |batch, count, folder| {
+                let _ = batch_tx.send((batch, count, folder.to_string()));
+            });
+            let _ = reply.send(res);
+        }
+        WpdRequest::PullFile {
+            pnp_id,
+            object_id,
+            dest_path,
+            reply,
+            ..
+        } => {
+            let _ = reply.send(sta_pull_file(&pnp_id, &object_id, &dest_path));
+        }
+        WpdRequest::DeleteFile {
+            pnp_id,
+            object_id,
+            reply,
+        } => {
+            let _ = reply.send(sta_delete_file(&pnp_id, &object_id));
+        }
+        WpdRequest::ExtractThumbnail {
+            pnp_id,
+            object_id,
+            reply,
+        } => {
+            let _ = reply.send(sta_extract_thumbnail(&pnp_id, &object_id));
         }
     }
 }
@@ -1165,6 +1243,29 @@ fn sta_extract_thumbnail(pnp_id: &str, object_id: &str) -> Result<Option<Vec<u8>
 mod tests {
     use super::*;
     use windows::Win32::Devices::PortableDevices::WPD_DEVICE_TYPE_GENERIC;
+
+    #[test]
+    fn test_thumbnail_requests_queue_behind_transfer_pulls() {
+        let pull = |background: bool| WpdRequest::PullFile {
+            pnp_id: String::new(),
+            object_id: String::new(),
+            dest_path: PathBuf::new(),
+            background,
+            reply: oneshot::channel().0,
+        };
+        let thumb = WpdRequest::ExtractThumbnail {
+            pnp_id: String::new(),
+            object_id: String::new(),
+            reply: oneshot::channel().0,
+        };
+        let (mut fg, mut bg) = (VecDeque::new(), VecDeque::new());
+        for req in [thumb, pull(true), pull(false)] {
+            enqueue_request(req, &mut fg, &mut bg);
+        }
+        assert_eq!(fg.len(), 1);
+        assert!(matches!(fg[0], WpdRequest::PullFile { background: false, .. }));
+        assert_eq!(bg.len(), 2);
+    }
 
     #[test]
     fn test_wpd_pnp_serial_and_date_helpers() {

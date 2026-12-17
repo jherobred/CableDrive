@@ -116,6 +116,8 @@ pub struct ResumableUploader {
     http: reqwest::Client,
     base_url: String,
     backoff_base_ms: u64,
+    /// RFC 3339 `modifiedTime` for new Drive files (the media's own date).
+    modified_time: Option<String>,
 }
 
 impl ResumableUploader {
@@ -128,7 +130,15 @@ impl ResumableUploader {
             http,
             base_url: base_url.trim_end_matches('/').to_string(),
             backoff_base_ms,
+            modified_time: None,
         }
+    }
+
+    pub fn with_modified_epoch(mut self, epoch: Option<i64>) -> Self {
+        self.modified_time = epoch
+            .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        self
     }
 
     pub async fn start_session(
@@ -163,10 +173,13 @@ impl ResumableUploader {
             "{}/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true",
             self.base_url
         );
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "name": target.filename,
             "parents": [target.folder_id],
         });
+        if let Some(modified_time) = &self.modified_time {
+            body["modifiedTime"] = serde_json::Value::String(modified_time.clone());
+        }
 
         let resp = self
             .http
@@ -1342,6 +1355,14 @@ mod tests {
 
     fn make_pattern_bytes(len: usize) -> Vec<u8> {
         (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect()
+    }
+
+    #[test]
+    fn test_modified_epoch_becomes_rfc3339_drive_modified_time() {
+        let up = ResumableUploader::new(reqwest::Client::new()).with_modified_epoch(Some(1_797_500_000));
+        assert_eq!(up.modified_time.as_deref(), Some("2026-12-17T09:33:20Z"));
+        let none = ResumableUploader::new(reqwest::Client::new()).with_modified_epoch(None);
+        assert!(none.modified_time.is_none());
     }
 
     #[test]

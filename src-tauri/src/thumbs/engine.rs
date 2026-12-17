@@ -1073,7 +1073,7 @@ impl ThumbnailEngine {
 
                 let tmp_input = TempFileGuard::new(self.make_temp_path(&key, &ext)?);
                 device_mgr
-                    .pull_file(
+                    .pull_file_background(
                         &item.device_serial,
                         item.transport,
                         &item.device_path,
@@ -1143,7 +1143,7 @@ impl ThumbnailEngine {
 
                 let tmp_input = TempFileGuard::new(self.make_temp_path(&key, &ext)?);
                 device_mgr
-                    .pull_file(
+                    .pull_file_background(
                         &item.device_serial,
                         item.transport,
                         &item.device_path,
