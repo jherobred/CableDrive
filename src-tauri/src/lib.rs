@@ -1,4 +1,5 @@
 pub mod models;
+pub mod storage;
 
 use tauri::Manager;
 
