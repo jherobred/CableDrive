@@ -29,9 +29,13 @@ export function QuickPreviewModal({
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const activeItemId = item?.id ?? null;
 
   useEffect(() => {
-    if (!item) {
+    if (!activeItemId) {
       return;
     }
 
@@ -44,7 +48,7 @@ export function QuickPreviewModal({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key === "Tab" && dialogRef.current) {
@@ -71,8 +75,9 @@ export function QuickPreviewModal({
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
       previousFocusRef.current?.focus();
+      previousFocusRef.current = null;
     };
-  }, [item, onClose]);
+  }, [activeItemId]);
 
   useEffect(() => {
     if (!item) {
@@ -256,7 +261,7 @@ export function QuickPreviewModal({
 
               <div>
                 <dt className="text-[#9AA3B2]">Phone path</dt>
-                <dd className="mt-0.5 break-all font-mono text-[11px] text-[#9AA3B2]">
+                <dd className="mt-0.5 break-all text-[11px] text-[#9AA3B2]">
                   {item.devicePath}
                 </dd>
               </div>

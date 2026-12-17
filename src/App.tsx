@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useCallback, useEffect } from "react";
 import { CloseIcon } from "./components/Icons";
 import { LeftRail } from "./components/LeftRail";
 import { MediaGallery } from "./components/MediaGallery";
@@ -62,6 +62,27 @@ function PlaceholderNoticeDialog({
 
 function StudioShell() {
   const store = useAppStore();
+  const { setPreviewItem, toggleSelectItem, setOAuthOpen, setSettingsOpen } =
+    store;
+
+  const handleClosePreview = useCallback(() => {
+    setPreviewItem(null);
+  }, [setPreviewItem]);
+
+  const handleTogglePreviewSelect = useCallback(
+    (id: string) => {
+      toggleSelectItem(id);
+    },
+    [toggleSelectItem]
+  );
+
+  const handleCloseOAuth = useCallback(() => {
+    setOAuthOpen(false);
+  }, [setOAuthOpen]);
+
+  const handleCloseSettings = useCallback(() => {
+    setSettingsOpen(false);
+  }, [setSettingsOpen]);
 
   return (
     <div
@@ -137,8 +158,8 @@ function StudioShell() {
         selected={
           store.previewItem ? store.selectedIds.has(store.previewItem.id) : false
         }
-        onToggleSelect={(id) => store.toggleSelectItem(id)}
-        onClose={() => store.setPreviewItem(null)}
+        onToggleSelect={handleTogglePreviewSelect}
+        onClose={handleClosePreview}
       />
 
       {/* Task 9 replaces these modal slots with OAuthSetupModal, SettingsModal, ActionDock, and TransferQueueDrawer */}
@@ -146,7 +167,7 @@ function StudioShell() {
         <PlaceholderNoticeDialog
           title="Google Drive Account"
           body="Google OAuth setup wizard will open here once wired in the next step."
-          onClose={() => store.setOAuthOpen(false)}
+          onClose={handleCloseOAuth}
         />
       )}
 
@@ -154,7 +175,7 @@ function StudioShell() {
         <PlaceholderNoticeDialog
           title="CableDrive Settings"
           body="Settings panel will open here once wired in the next step."
-          onClose={() => store.setSettingsOpen(false)}
+          onClose={handleCloseSettings}
         />
       )}
     </div>

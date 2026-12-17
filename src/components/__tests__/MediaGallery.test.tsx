@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { DeviceInfo, MediaItem } from "../../types/cabledrive";
@@ -183,5 +183,139 @@ describe("MediaGallery", () => {
 
     await user.click(screen.getByRole("button", { name: /Preview 4K_Clip\.mp4/i }));
     expect(onOpenPreview).toHaveBeenCalledTimes(2);
+  });
+
+  it("attaches ResizeObserver when scroll container mounts after scan error state", () => {
+    const originalResizeObserver = globalThis.ResizeObserver;
+    const observedTargets: Element[] = [];
+    const disconnectMock = vi.fn();
+    const instances: Array<{
+      cb: ResizeObserverCallback;
+      targets: Set<Element>;
+      instance: ResizeObserver;
+    }> = [];
+
+    class MockResizeObserver {
+      private entry: {
+        cb: ResizeObserverCallback;
+        targets: Set<Element>;
+        instance: ResizeObserver;
+      };
+
+      constructor(cb: ResizeObserverCallback) {
+        this.entry = { cb, targets: new Set<Element>(), instance: this };
+        instances.push(this.entry);
+      }
+      observe(target: Element) {
+        observedTargets.push(target);
+        this.entry.targets.add(target);
+      }
+      unobserve(target: Element) {
+        this.entry.targets.delete(target);
+      }
+      disconnect() {
+        this.entry.targets.clear();
+        disconnectMock();
+      }
+    }
+
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+    try {
+      const items = [
+        makeItem({ id: "item-1", filename: "IMG_001.jpg" }),
+        makeItem({ id: "item-2", filename: "IMG_002.jpg" }),
+      ];
+
+      const { rerender, container } = render(
+        <MediaGallery
+          {...makeProps({
+            items: [],
+            scanError: "ADB daemon failed to respond.",
+          })}
+        />
+      );
+
+      expect(observedTargets).toHaveLength(0);
+
+      rerender(
+        <MediaGallery
+          {...makeProps({
+            items,
+            scanError: null,
+          })}
+        />
+      );
+
+      const scrollContainer = container.querySelector(".overflow-y-auto");
+      expect(scrollContainer).not.toBeNull();
+      expect(observedTargets).toContain(scrollContainer);
+
+      act(() => {
+        for (const item of instances) {
+          if (scrollContainer && item.targets.has(scrollContainer)) {
+            item.cb(
+              [
+                {
+                  target: scrollContainer,
+                  contentRect: { width: 1200, height: 720 },
+                } as ResizeObserverEntry,
+              ],
+              item.instance
+            );
+          }
+        }
+      });
+
+      const grid = container.querySelector(".grid");
+      expect(grid).toHaveStyle({
+        gridTemplateColumns: "repeat(7, minmax(0, 1fr))",
+      });
+
+      rerender(
+        <MediaGallery
+          {...makeProps({
+            device: null,
+            items: [],
+          })}
+        />
+      );
+      expect(disconnectMock).toHaveBeenCalled();
+    } finally {
+      globalThis.ResizeObserver = originalResizeObserver;
+    }
+  });
+
+  it("applies tabular-nums only to numeric values in scan progress and video overlays", () => {
+    const mtpVideo = makeItem({
+      id: "vid-mtp",
+      transport: "mtp",
+      filename: "MTP_Clip.mp4",
+      mediaType: "video",
+      mimeType: "video/mp4",
+      sizeBytes: 1_932_735_283,
+      durationMs: null,
+    });
+
+    render(
+      <MediaGallery
+        {...makeProps({
+          device: makeDevice({ transport: "mtp" }),
+          items: [mtpVideo],
+          scanning: true,
+          scanProgress: { scanned: 312, folder: "Camera" },
+        })}
+      />
+    );
+
+    const scannedCount = screen.getByText("312");
+    expect(scannedCount).toHaveClass("tabular-nums");
+    expect(scannedCount.parentElement).not.toHaveClass("tabular-nums");
+
+    const videoLabel = screen.getByText("VIDEO");
+    expect(videoLabel).not.toHaveClass("tabular-nums");
+
+    const sizeLabel = screen.getByText("1.8 GB");
+    expect(sizeLabel).toHaveClass("tabular-nums");
   });
 });

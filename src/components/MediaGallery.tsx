@@ -186,9 +186,11 @@ function MediaTile({
 
         {item.mediaType === "video" && (
           <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-[#0D0F12]/90 px-2 py-1 text-[11px] text-[#F3F5F8]">
-            <span className="tabular-nums font-medium">
-              {durationLabel || "VIDEO"}
-            </span>
+            {durationLabel ? (
+              <span className="tabular-nums font-medium">{durationLabel}</span>
+            ) : (
+              <span className="font-medium">VIDEO</span>
+            )}
             <span className="tabular-nums text-[#9AA3B2]">{sizeLabel}</span>
           </div>
         )}
@@ -233,21 +235,26 @@ export function MediaGallery({
   onOpenPreview,
 }: MediaGalleryProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState(0);
   const [mtpBannerDismissed, setMtpBannerDismissed] = useState(false);
+
+  const setScrollContainer = useCallback((node: HTMLDivElement | null) => {
+    scrollRef.current = node;
+    setScrollEl(node);
+  }, []);
 
   useEffect(() => {
     setMtpBannerDismissed(false);
   }, [device?.id, device?.transport]);
 
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || typeof ResizeObserver === "undefined") {
+    if (!scrollEl || typeof ResizeObserver === "undefined") {
       return;
     }
 
     const updateWidth = () => {
-      setContainerWidth(el.clientWidth);
+      setContainerWidth(scrollEl.clientWidth);
     };
 
     updateWidth();
@@ -259,9 +266,9 @@ export function MediaGallery({
         updateWidth();
       }
     });
-    observer.observe(el);
+    observer.observe(scrollEl);
     return () => observer.disconnect();
-  }, [device?.state]);
+  }, [scrollEl]);
 
   const columns = useMemo(
     () => computeColumnCount(containerWidth),
@@ -678,8 +685,9 @@ export function MediaGallery({
                 ? `Scanning ${scanProgress.folder}... `
                 : "Scanning connected device... "}
               {scanProgress && (
-                <span className="tabular-nums font-medium text-[#60A5FA]">
-                  {scanProgress.scanned} files found
+                <span className="font-medium text-[#60A5FA]">
+                  <span className="tabular-nums">{scanProgress.scanned}</span>{" "}
+                  files found
                 </span>
               )}
             </span>
@@ -755,7 +763,7 @@ export function MediaGallery({
         </div>
       ) : (
         <div
-          ref={scrollRef}
+          ref={setScrollContainer}
           className="min-h-0 flex-1 overflow-y-auto px-4 py-3"
         >
           <div

@@ -158,7 +158,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const [destinations, setDestinations] = useState<Destination[]>([]);
   const [activeDestinationId, setActiveDestinationId] = useState<string | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatus>(DEFAULT_AUTH_STATUS);
-  const [transfers, setTransfers] = useState<TransferTask[]>([]);
+  const [transfers, setTransfersState] = useState<TransferTask[]>([]);
   const [transferSpeeds, setTransferSpeeds] = useState<Record<string, TransferSpeedEntry>>({});
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [toolStatus, setToolStatus] = useState<ToolStatus>(DEFAULT_TOOL_STATUS);
@@ -175,6 +175,14 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
 
   const activeDeviceIdRef = useRef<string | null>(null);
   activeDeviceIdRef.current = activeDeviceId;
+
+  const transfersRef = useRef<TransferTask[]>([]);
+  const syncingTransfersRef = useRef(false);
+
+  const setTransfers = useCallback((nextTransfers: TransferTask[]) => {
+    transfersRef.current = nextTransfers;
+    setTransfersState(nextTransfers);
+  }, []);
 
   const lastAnchorIdRef = useRef<string | null>(null);
   const scanSeqRef = useRef(0);
@@ -290,7 +298,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     const list = await listTransfers();
     setTransfers(list);
     return list;
-  }, []);
+  }, [setTransfers]);
 
   const refreshSettings = useCallback(async () => {
     const loaded = await getSettings();
@@ -401,13 +409,14 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         },
       }));
 
-      let matched = false;
-      setTransfers((prev) =>
-        prev.map((task) => {
+      const current = transfersRef.current;
+      const known = current.some((task) => task.id === progress.taskId);
+
+      if (known) {
+        const nextTransfers = current.map((task) => {
           if (task.id !== progress.taskId) {
             return task;
           }
-          matched = true;
           return {
             ...task,
             state: progress.state,
@@ -417,17 +426,20 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
             driveFileId: progress.driveFileId ?? task.driveFileId,
             updatedAt: Math.floor(Date.now() / 1000),
           };
-        })
-      );
-
-      if (!matched) {
+        });
+        setTransfers(nextTransfers);
+      } else if (!syncingTransfersRef.current) {
+        syncingTransfersRef.current = true;
         void listTransfers()
           .then((list) => {
             if (active) {
               setTransfers(list);
             }
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => {
+            syncingTransfersRef.current = false;
+          });
       }
     }).then((unlisten) => {
       if (active) {
@@ -443,7 +455,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         unlisten();
       }
     };
-  }, [applyDevicesUpdate]);
+  }, [applyDevicesUpdate, setTransfers]);
 
   const pumpThumbnailQueue = useCallback(() => {
     while (
@@ -769,6 +781,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       refreshSettings,
       refreshStagingFreeBytes,
       refreshToolStatus,
+      setTransfers,
     ]
   );
 
