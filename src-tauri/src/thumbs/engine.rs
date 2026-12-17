@@ -23,6 +23,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn ffmpeg_command(ffmpeg_path: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(ffmpeg_path);
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
@@ -317,8 +318,8 @@ impl ThumbnailEngine {
         lock
     }
 
-    fn make_temp_path(&self, key: &str, ext: &str) -> Result<PathBuf, String> {
-        let tmp_dir = self.cache_dir.join("tmp");
+    fn make_temp_path_in(cache_dir: &Path, key: &str, ext: &str) -> Result<PathBuf, String> {
+        let tmp_dir = cache_dir.join("tmp");
         std::fs::create_dir_all(&tmp_dir).map_err(|e| {
             format!(
                 "failed to create thumbnail temp directory {}: {e}",
@@ -328,13 +329,21 @@ impl ThumbnailEngine {
         Ok(tmp_dir.join(format!("{key}-{}.{ext}", uuid::Uuid::new_v4())))
     }
 
-    fn write_bytes_atomically(&self, dest_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fn make_temp_path(&self, key: &str, ext: &str) -> Result<PathBuf, String> {
+        Self::make_temp_path_in(&self.cache_dir, key, ext)
+    }
+
+    fn write_bytes_atomically_in(
+        cache_dir: &Path,
+        dest_path: &Path,
+        bytes: &[u8],
+    ) -> Result<(), String> {
         ensure_parent_dir(dest_path)?;
         let stem = dest_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("thumb");
-        let guard = TempFileGuard::new(self.make_temp_path(stem, "part")?);
+        let guard = TempFileGuard::new(Self::make_temp_path_in(cache_dir, stem, "part")?);
 
         std::fs::write(guard.path(), bytes)
             .map_err(|e| format!("failed to write temp file {}: {e}", guard.path().display()))?;
@@ -344,11 +353,21 @@ impl ThumbnailEngine {
         Ok(())
     }
 
-    fn commit_encoded_thumbnail(&self, cache_path: &Path, raw_bytes: &[u8]) -> Result<(), String> {
-        let jpeg_bytes = encode_jpeg_thumbnail(raw_bytes)?;
-        self.write_bytes_atomically(cache_path, &jpeg_bytes)?;
-        let _ = self.evict_if_needed();
-        Ok(())
+    async fn commit_encoded_thumbnail(
+        &self,
+        cache_path: PathBuf,
+        raw_bytes: Vec<u8>,
+    ) -> Result<(), String> {
+        let cache_dir = self.cache_dir.clone();
+        let max_bytes = self.max_bytes;
+        tokio::task::spawn_blocking(move || {
+            let jpeg_bytes = encode_jpeg_thumbnail(&raw_bytes)?;
+            Self::write_bytes_atomically_in(&cache_dir, &cache_path, &jpeg_bytes)?;
+            let _ = Self::evict_cache_dir_if_needed(&cache_dir, max_bytes);
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("thumbnail commit task failed: {e}"))?
     }
 
     async fn commit_thumbnail_from_file(
@@ -359,7 +378,8 @@ impl ThumbnailEngine {
         let bytes = tokio::fs::read(src_path)
             .await
             .map_err(|e| format!("failed to read extracted thumbnail {}: {e}", src_path.display()))?;
-        self.commit_encoded_thumbnail(cache_path, &bytes)
+        self.commit_encoded_thumbnail(cache_path.to_path_buf(), bytes)
+            .await
     }
 
     pub async fn get_or_generate(
@@ -390,7 +410,11 @@ impl ThumbnailEngine {
 
         // 1. Prefer device-native thumbnail (WPD resource or ADB MediaStore thumbnail).
         if let Some(raw_bytes) = device_mgr.extract_thumbnail_bytes(item).await? {
-            if self.commit_encoded_thumbnail(&cache_path, &raw_bytes).is_ok() {
+            if self
+                .commit_encoded_thumbnail(cache_path.clone(), raw_bytes)
+                .await
+                .is_ok()
+            {
                 return Ok(Some(cache_path));
             }
         }
@@ -417,7 +441,11 @@ impl ThumbnailEngine {
                     format!("failed to read pulled photo {}: {e}", tmp_input.path().display())
                 })?;
 
-                if self.commit_encoded_thumbnail(&cache_path, &raw_bytes).is_ok() {
+                if self
+                    .commit_encoded_thumbnail(cache_path.clone(), raw_bytes)
+                    .await
+                    .is_ok()
+                {
                     return Ok(Some(cache_path));
                 }
 
@@ -468,15 +496,15 @@ impl ThumbnailEngine {
         }
     }
 
-    pub fn evict_if_needed(&self) -> Result<usize, String> {
-        if !self.cache_dir.exists() {
+    fn evict_cache_dir_if_needed(cache_dir: &Path, max_bytes: u64) -> Result<usize, String> {
+        if !cache_dir.exists() {
             return Ok(0);
         }
 
-        let entries = std::fs::read_dir(&self.cache_dir).map_err(|e| {
+        let entries = std::fs::read_dir(cache_dir).map_err(|e| {
             format!(
                 "failed to read thumbnail cache directory {}: {e}",
-                self.cache_dir.display()
+                cache_dir.display()
             )
         })?;
 
@@ -506,7 +534,7 @@ impl ThumbnailEngine {
             files.push((timestamp, path, len));
         }
 
-        if total_bytes <= self.max_bytes {
+        if total_bytes <= max_bytes {
             return Ok(0);
         }
 
@@ -514,7 +542,7 @@ impl ThumbnailEngine {
 
         let mut removed = 0usize;
         for (_, path, len) in files {
-            if total_bytes <= self.max_bytes {
+            if total_bytes <= max_bytes {
                 break;
             }
             if std::fs::remove_file(&path).is_ok() {
@@ -524,6 +552,10 @@ impl ThumbnailEngine {
         }
 
         Ok(removed)
+    }
+
+    pub fn evict_if_needed(&self) -> Result<usize, String> {
+        Self::evict_cache_dir_if_needed(&self.cache_dir, self.max_bytes)
     }
 
     pub fn clear_cache(&self) -> Result<u64, String> {
