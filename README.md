@@ -6,6 +6,18 @@ Windows desktop app for browsing Android photos and videos over USB and uploadin
 
 ![Resumable Transfer Queue](docs/screenshots/queue.png)
 
+![CableDrive Setup Installer](docs/screenshots/installer.png)
+
+## Download
+
+Get the latest Windows build from [GitHub Releases](https://github.com/jherobred/CableDrive/releases/latest):
+
+- **`CableDrive-Setup-<version>.exe`**: Designed dark studio installer and uninstaller (per-user install, no admin prompt, Start Menu and optional Desktop shortcut, Windows Apps entry).
+- **`CableDrive-<version>-portable.exe`**: Standalone executable with nothing to install.
+- **`SHA256SUMS.txt`**: SHA-256 checksums for every release binary.
+
+> Windows SmartScreen may show a warning on first launch because the release binaries are unsigned. Click **More info** then **Run anyway** if you choose to run the prebuilt binary, or build from source below.
+
 ## Key Features
 
 - **ADB Fast Mode + Windows MTP/WPD Fallback**: Detects connected Android phones automatically over USB, prioritizing ADB when USB Debugging is enabled and falling back to Windows Portable Devices (MTP) when it is off.
@@ -15,6 +27,7 @@ Windows desktop app for browsing Android photos and videos over USB and uploadin
 - **Windows System Tray Continuation**: Closing the window during active uploads minimizes CableDrive to the system tray and notifies on batch completion or failure.
 - **DPAPI Encrypted Credentials**: Protects OAuth tokens and client secrets at rest using Windows DPAPI (`CryptProtectData`).
 - **Read-Only Phone Access**: All ADB and MTP operations are copy-only and never delete or modify files on the phone.
+- **In-App Update Check**: Checks GitHub Releases in the background and surfaces a cobalt blue `Update` button in the top bar only when a newer version is available, verifying downloaded installers against `SHA256SUMS.txt` before launching.
 
 ## Requirements
 
@@ -37,10 +50,10 @@ npm install
 npm run tauri dev
 ```
 
-Build a production Windows binary:
+Build the designed Windows installer, portable `.exe`, and `SHA256SUMS.txt` into `dist/`:
 
 ```powershell
-npm run tauri build
+powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
 
 Run tests:
@@ -48,6 +61,7 @@ Run tests:
 ```powershell
 npm test
 cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path installer/Cargo.toml
 ```
 
 ## Tech Stack & License
