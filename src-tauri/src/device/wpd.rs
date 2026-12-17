@@ -986,8 +986,9 @@ fn traverse_wpd_folder<F>(
         }
 
         let size_bytes = get_u64_prop(&vals, &WPD_OBJECT_SIZE).unwrap_or(0);
-        let modified_epoch = get_date_prop(&vals, &WPD_OBJECT_DATE_MODIFIED)
-            .or_else(|| get_date_prop(&vals, &WPD_OBJECT_DATE_CREATED))
+        // Creation date first; many Android MTP servers leave it empty, so fall back to modified.
+        let modified_epoch = get_date_prop(&vals, &WPD_OBJECT_DATE_CREATED)
+            .or_else(|| get_date_prop(&vals, &WPD_OBJECT_DATE_MODIFIED))
             .unwrap_or(0);
         let width = get_u32_prop(&vals, &WPD_MEDIA_WIDTH).filter(|&w| w > 0);
         let height = get_u32_prop(&vals, &WPD_MEDIA_HEIGHT).filter(|&h| h > 0);

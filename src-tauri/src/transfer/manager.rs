@@ -418,6 +418,10 @@ impl TransferManager {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| destination.drive_name.clone());
 
+        // Upload newest media first by the phone's date, whatever order the UI sent.
+        let mut items = items;
+        items.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch));
+
         let mut active_keys = self.db.list_active_dedup_keys(&destination.folder_id)?;
         let mut created = Vec::with_capacity(items.len());
         let mut entries = Vec::with_capacity(items.len());
@@ -2291,6 +2295,38 @@ mod tests {
     fn test_available_disk_bytes_returns_nonzero_for_temp_dir() {
         let free = available_disk_bytes(&std::env::temp_dir()).expect("query disk free space");
         assert!(free > 0);
+    }
+
+    #[tokio::test]
+    async fn test_enqueue_batch_queues_newest_media_first() {
+        let db = Arc::new(Database::open_in_memory().expect("open db"));
+        let tmp = std::env::temp_dir();
+        let mgr = TransferManager::with_drive_base_url(
+            Arc::clone(&db),
+            tmp.join("unused-tokens"),
+            tmp.join("unused-staging"),
+            Arc::new(MockMediaSource::new(vec![])),
+            reqwest::Client::new(),
+            Arc::new(|_| {}),
+            Arc::new(|_, _| {}),
+            "http://127.0.0.1:9".to_string(),
+            10,
+        );
+        let items: Vec<MediaItem> = [("old.jpg", 100), ("new.jpg", 300), ("mid.jpg", 200)]
+            .into_iter()
+            .map(|(name, epoch)| {
+                let mut item = make_media_item(name, TransportMode::Mtp, 10);
+                item.modified_epoch = epoch;
+                item
+            })
+            .collect();
+        let created = mgr
+            .enqueue_batch(items, &make_destination(), false, false)
+            .await
+            .expect("enqueue");
+        let names: Vec<_> = created.iter().map(|t| t.filename.as_str()).collect();
+        assert_eq!(names, ["new.jpg", "mid.jpg", "old.jpg"]);
+        assert_eq!(created[0].media_modified_epoch, Some(300));
     }
 
     #[tokio::test]

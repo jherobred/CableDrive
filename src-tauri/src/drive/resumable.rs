@@ -177,8 +177,9 @@ impl ResumableUploader {
             "name": target.filename,
             "parents": [target.folder_id],
         });
-        if let Some(modified_time) = &self.modified_time {
-            body["modifiedTime"] = serde_json::Value::String(modified_time.clone());
+        if let Some(media_time) = &self.modified_time {
+            body["createdTime"] = serde_json::Value::String(media_time.clone());
+            body["modifiedTime"] = serde_json::Value::String(media_time.clone());
         }
 
         let resp = self
