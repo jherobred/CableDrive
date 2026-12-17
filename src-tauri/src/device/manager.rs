@@ -1,0 +1,384 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::RwLock;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::process::{Child, ChildStdout};
+
+use crate::device::adb::{
+    discover_adb_path, list_adb_devices, open_adb_file_stream, pull_adb_file,
+    pull_adb_mediastore_thumbnail, scan_adb_media,
+};
+use crate::device::wpd::WpdClient;
+use crate::models::{DeviceConnectionState, DeviceInfo, MediaItem, TransportMode};
+
+fn normalize_serial(serial: &str) -> String {
+    serial.trim().to_ascii_lowercase()
+}
+
+fn normalize_model(model: &str) -> String {
+    model
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '_')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Keeps all ADB devices and drops any MTP device representing the same physical phone (matching serial or model).
+pub fn deduplicate_devices(adb: Vec<DeviceInfo>, mtp: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
+    let adb_serials: HashSet<String> = adb
+        .iter()
+        .map(|d| normalize_serial(&d.serial))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let adb_models: HashSet<String> = adb
+        .iter()
+        .map(|d| normalize_model(&d.model))
+        .filter(|m| !m.is_empty())
+        .collect();
+
+    let mut combined = adb;
+    for device in mtp {
+        let serial_norm = normalize_serial(&device.serial);
+        let model_norm = normalize_model(&device.model);
+
+        let same_serial = !serial_norm.is_empty() && adb_serials.contains(&serial_norm);
+        let same_model = !model_norm.is_empty() && adb_models.contains(&model_norm);
+
+        if !same_serial && !same_model {
+            combined.push(device);
+        }
+    }
+
+    combined
+}
+
+struct AdbChildStream {
+    child: Child,
+    stdout: ChildStdout,
+}
+
+impl AsyncRead for AdbChildStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+impl Drop for AdbChildStream {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
+pub struct DeviceManager {
+    adb_override: RwLock<Option<String>>,
+    wpd: WpdClient,
+    cached_devices: RwLock<Option<Vec<DeviceInfo>>>,
+    mtp_serial_to_pnp: RwLock<HashMap<String, String>>,
+}
+
+impl DeviceManager {
+    pub fn new(adb_override: Option<String>) -> Self {
+        Self {
+            adb_override: RwLock::new(adb_override),
+            wpd: WpdClient::new(),
+            cached_devices: RwLock::new(None),
+            mtp_serial_to_pnp: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn set_adb_override(&self, adb_override: Option<String>) {
+        let mut guard = self
+            .adb_override
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = adb_override;
+    }
+
+    pub fn adb_path(&self) -> Option<PathBuf> {
+        let guard = self
+            .adb_override
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        discover_adb_path(guard.as_deref())
+    }
+
+    fn cache_mtp_devices(&self, mtp_devices: &[DeviceInfo], replace: bool) {
+        let mut map_guard = self
+            .mtp_serial_to_pnp
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if replace {
+            map_guard.clear();
+        }
+        for dev in mtp_devices {
+            if let Some(pnp_id) = dev.id.strip_prefix("mtp:") {
+                let key = normalize_serial(&dev.serial);
+                if !key.is_empty() {
+                    map_guard.insert(key, pnp_id.to_string());
+                }
+            }
+        }
+    }
+
+    pub async fn refresh_devices(&self) -> Vec<DeviceInfo> {
+        let adb_future = async {
+            match self.adb_path() {
+                Some(path) => list_adb_devices(&path).await.unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let mtp_future = async { self.wpd.list_devices().await.unwrap_or_default() };
+
+        let (adb_devices, mtp_devices) = tokio::join!(adb_future, mtp_future);
+        self.cache_mtp_devices(&mtp_devices, true);
+
+        let merged = deduplicate_devices(adb_devices, mtp_devices);
+        {
+            let mut cache = self
+                .cached_devices
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *cache = Some(merged.clone());
+        }
+        merged
+    }
+
+    pub async fn list_devices(&self) -> Vec<DeviceInfo> {
+        let cached = {
+            let guard = self
+                .cached_devices
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.clone()
+        };
+        match cached {
+            Some(devices) => devices,
+            None => self.refresh_devices().await,
+        }
+    }
+
+    async fn resolve_device(&self, device_id: &str) -> Option<DeviceInfo> {
+        let was_cached = self
+            .cached_devices
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        let current = self.list_devices().await;
+        if let Some(found) = current.into_iter().find(|d| d.id == device_id) {
+            return Some(found);
+        }
+        if !was_cached {
+            return None;
+        }
+        self.refresh_devices()
+            .await
+            .into_iter()
+            .find(|d| d.id == device_id)
+    }
+
+    async fn resolve_mtp_pnp_id(&self, device_serial: &str) -> Result<String, String> {
+        if let Some(pnp) = device_serial.strip_prefix("mtp:") {
+            return Ok(pnp.to_string());
+        }
+        let target_key = normalize_serial(device_serial);
+        {
+            let guard = self
+                .mtp_serial_to_pnp
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pnp_id) = guard.get(&target_key) {
+                return Ok(pnp_id.clone());
+            }
+        }
+
+        let mtp_devices = self.wpd.list_devices().await?;
+        self.cache_mtp_devices(&mtp_devices, false);
+
+        mtp_devices
+            .into_iter()
+            .find(|d| normalize_serial(&d.serial) == target_key)
+            .and_then(|d| d.id.strip_prefix("mtp:").map(ToString::to_string))
+            .ok_or_else(|| format!("MTP device not found for serial {device_serial}"))
+    }
+
+    pub async fn scan_media<F>(
+        &self,
+        device_id: &str,
+        on_progress: F,
+    ) -> Result<Vec<MediaItem>, String>
+    where
+        F: Fn(usize, &str) + Send + Sync,
+    {
+        if let Some(device) = self.resolve_device(device_id).await {
+            if device.state != DeviceConnectionState::Connected {
+                return Err(device
+                    .message
+                    .unwrap_or_else(|| format!("Device {} is not ready", device.model)));
+            }
+            return match device.transport {
+                TransportMode::Adb => {
+                    let adb = self
+                        .adb_path()
+                        .ok_or_else(|| "ADB executable not found. Configure adb.exe path in Settings.".to_string())?;
+                    scan_adb_media(&adb, &device.serial, on_progress).await
+                }
+                TransportMode::Mtp => {
+                    let pnp_id = device
+                        .id
+                        .strip_prefix("mtp:")
+                        .unwrap_or(&device.id)
+                        .to_string();
+                    self.wpd.scan_media(&pnp_id, &device.serial, on_progress).await
+                }
+            };
+        }
+
+        if let Some(serial) = device_id.strip_prefix("adb:") {
+            let adb = self
+                .adb_path()
+                .ok_or_else(|| "ADB executable not found. Configure adb.exe path in Settings.".to_string())?;
+            return scan_adb_media(&adb, serial, on_progress).await;
+        }
+
+        Err(format!("Device not connected: {device_id}"))
+    }
+
+    pub async fn pull_file(
+        &self,
+        device_serial: &str,
+        transport: TransportMode,
+        device_path: &str,
+        dest_path: &Path,
+    ) -> Result<(), String> {
+        match transport {
+            TransportMode::Adb => {
+                let adb = self
+                    .adb_path()
+                    .ok_or_else(|| "ADB executable not found. Configure adb.exe path in Settings.".to_string())?;
+                pull_adb_file(&adb, device_serial, device_path, dest_path).await
+            }
+            TransportMode::Mtp => {
+                let pnp_id = self.resolve_mtp_pnp_id(device_serial).await?;
+                self.wpd.pull_file(&pnp_id, device_path, dest_path).await
+            }
+        }
+    }
+
+    pub async fn open_adb_stream(
+        &self,
+        device_serial: &str,
+        device_path: &str,
+    ) -> Result<Box<dyn AsyncRead + Unpin + Send>, String> {
+        let adb = self
+            .adb_path()
+            .ok_or_else(|| "ADB executable not found. Configure adb.exe path in Settings.".to_string())?;
+        let mut child = open_adb_file_stream(&adb, device_serial, device_path).await?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "adb exec-out child missing piped stdout".to_string())?;
+        Ok(Box::new(AdbChildStream { child, stdout }))
+    }
+
+    pub async fn extract_thumbnail_bytes(
+        &self,
+        item: &MediaItem,
+    ) -> Result<Option<Vec<u8>>, String> {
+        match item.transport {
+            TransportMode::Adb => {
+                let Some(adb) = self.adb_path() else {
+                    return Ok(None);
+                };
+                pull_adb_mediastore_thumbnail(
+                    &adb,
+                    &item.device_serial,
+                    &item.device_path,
+                    item.media_type,
+                )
+                .await
+            }
+            TransportMode::Mtp => {
+                let pnp_id = self.resolve_mtp_pnp_id(&item.device_serial).await?;
+                self.wpd.extract_thumbnail(&pnp_id, &item.device_path).await
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::DeviceConnectionState;
+
+    #[test]
+    fn test_deduplicate_devices_prefers_adb_over_mtp() {
+        let adb = vec![DeviceInfo {
+            id: "adb:ABC123".to_string(),
+            serial: "ABC123".to_string(),
+            model: "Pixel 8".to_string(),
+            transport: TransportMode::Adb,
+            state: DeviceConnectionState::Connected,
+            message: None,
+        }];
+        let mtp = vec![
+            DeviceInfo {
+                id: "mtp:\\\\?\\usb#vid_18d1#abc123".to_string(),
+                serial: "abc123".to_string(),
+                model: "Pixel 8".to_string(),
+                transport: TransportMode::Mtp,
+                state: DeviceConnectionState::Connected,
+                message: None,
+            },
+            DeviceInfo {
+                id: "mtp:\\\\?\\usb#vid_04e8#xyz999".to_string(),
+                serial: "XYZ999".to_string(),
+                model: "Galaxy S24".to_string(),
+                transport: TransportMode::Mtp,
+                state: DeviceConnectionState::Connected,
+                message: None,
+            },
+        ];
+
+        let deduped = deduplicate_devices(adb, mtp);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].id, "adb:ABC123");
+        assert_eq!(deduped[0].transport, TransportMode::Adb);
+        assert_eq!(deduped[1].serial, "XYZ999");
+        assert_eq!(deduped[1].model, "Galaxy S24");
+        assert_eq!(deduped[1].transport, TransportMode::Mtp);
+    }
+
+    #[test]
+    fn test_deduplicate_devices_matches_normalized_model_when_mtp_serial_differs() {
+        let adb = vec![DeviceInfo {
+            id: "adb:SER_ADB".to_string(),
+            serial: "SER_ADB".to_string(),
+            model: "Pixel 8 Pro".to_string(),
+            transport: TransportMode::Adb,
+            state: DeviceConnectionState::Connected,
+            message: None,
+        }];
+        let mtp = vec![DeviceInfo {
+            id: "mtp:pnp1".to_string(),
+            serial: "PNPID_999".to_string(),
+            model: "pixel_8_pro".to_string(),
+            transport: TransportMode::Mtp,
+            state: DeviceConnectionState::Connected,
+            message: None,
+        }];
+
+        let deduped = deduplicate_devices(adb, mtp);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].id, "adb:SER_ADB");
+    }
+}
