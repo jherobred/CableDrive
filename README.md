@@ -21,13 +21,14 @@ Get the latest Windows build from [GitHub Releases](https://github.com/jherobred
 ## Key Features
 
 - **ADB Fast Mode + Windows MTP/WPD Fallback**: Detects connected Android phones automatically over USB, prioritizing ADB when USB Debugging is enabled and falling back to Windows Portable Devices (MTP) when it is off.
-- **Paste & Bookmark Any Drive Folder**: Accepts personal My Drive and Shared Drive folder URLs or IDs, verifies write permissions (`canAddChildren`), and saves bookmarks locally in SQLite.
-- **Visual Date-Grouped Thumbnail Browser**: Virtualized media grid grouped by capture date with album counts, media type filters, filename search, whole-day selection, and quick photo preview.
-- **Resumable Chunked Uploads**: Uploads files using 8 MiB chunks (16 MiB for files 500 MiB or larger) over Google Drive API v3, recovering byte offsets (`308 Resume Incomplete`) across network drops, pauses, and app restarts.
-- **Windows System Tray Continuation**: Closing the window during active uploads minimizes CableDrive to the system tray and notifies on batch completion or failure.
-- **DPAPI Encrypted Credentials**: Protects OAuth tokens and client secrets at rest using Windows DPAPI (`CryptProtectData`).
-- **Read-Only Phone Access**: All ADB and MTP operations are copy-only and never delete or modify files on the phone.
-- **In-App Update Check**: Checks GitHub Releases in the background and surfaces a cobalt blue `Update` button in the top bar only when a newer version is available, verifying downloaded installers against `SHA256SUMS.txt` before launching.
+- **Live Streaming Phone Scan**: Streams discovered photos and videos into the gallery immediately as the scan progresses instead of waiting for the entire device to finish scanning.
+- **Fast Thumbnails & Full-Screen Viewer**: Extracts embedded EXIF/RAW previews and video frames with EXIF orientation correction, 8-worker viewport-priority loading, and a full-screen photo/video viewer with zoom, rotation, keyboard stepping, and a right-side metadata details panel.
+- **Dates or Continuous Gallery**: Toggle between date-grouped sections and a continuous seamless media grid while keeping your selected sort order (newest, largest, or name).
+- **Built-In Google Drive Media Browser**: Switch to the Google Drive tab in the left rail to browse thumbnails, preview photos/RAW files, and stream uploaded videos directly from your Drive folders without using the Drive web UI.
+- **Resumable Chunked Uploads & Optional Move Mode**: Uploads files using 8 MiB chunks (16 MiB for files 500 MiB or larger) over Google Drive API v3, recovering byte offsets (`308 Resume Incomplete`) across network drops, pauses, and app restarts. Optional `Remove from phone after upload` mode deletes files from the phone only after Google Drive confirms the upload and exact byte size.
+- **Cancelled Transfers Log**: Keeps cancelled transfers out of the active queue in a dedicated `Cancelled Log` tab.
+- **One-Click In-Place Self-Update**: Checks GitHub Releases in the background and shows a blue `Update Now` button on the bottom-left only when a newer version is available, verifying `SHA256SUMS.txt` and updating the app in place in its own directory without re-running the installer.
+- **Windows System Tray & DPAPI Vault**: Minimizes to the system tray during active uploads and encrypts OAuth tokens and client secrets at rest with Windows DPAPI (`CryptProtectData`).
 
 ## Requirements
 
