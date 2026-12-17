@@ -22,7 +22,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' http://thumb.localhost thumb://localhost data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://thumb.localhost",
+      "csp": "default-src 'self'; img-src 'self' http://thumb.localhost thumb://localhost data: blob:; media-src 'self' http://thumb.localhost thumb://localhost blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://thumb.localhost",
       "assetProtocol": {
         "enable": false
       }

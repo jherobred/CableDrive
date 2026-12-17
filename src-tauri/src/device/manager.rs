@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::{Child, ChildStdout};
 
 use crate::device::adb::{
-    discover_adb_path, list_adb_devices, open_adb_file_stream, pull_adb_file,
+    discover_adb_path, list_adb_devices, open_adb_file_stream, pull_adb_file, pull_adb_file_head,
     pull_adb_mediastore_thumbnail, scan_adb_media,
 };
 use crate::device::wpd::WpdClient;
@@ -358,6 +358,29 @@ impl DeviceManager {
         }
     }
 
+    /// Pulls up to `max_bytes` from the start of a media file over ADB, or returns `Ok(None)` for MTP.
+    pub async fn pull_file_head(
+        &self,
+        device_serial: &str,
+        transport: TransportMode,
+        device_path: &str,
+        max_bytes: u64,
+        dest_path: &Path,
+    ) -> Result<Option<u64>, String> {
+        match transport {
+            TransportMode::Adb => {
+                let adb = self
+                    .adb_path()
+                    .ok_or_else(|| "ADB executable not found. Configure adb.exe path in Settings.".to_string())?;
+                let bytes =
+                    pull_adb_file_head(&adb, device_serial, device_path, max_bytes, dest_path)
+                        .await?;
+                Ok(Some(bytes))
+            }
+            TransportMode::Mtp => Ok(None),
+        }
+    }
+
     pub async fn open_adb_stream(
         &self,
         device_serial: &str,
@@ -510,5 +533,25 @@ mod tests {
             .expect("zero-exit stream should finish cleanly");
         assert!(read_bytes > 0);
         assert!(String::from_utf8_lossy(&buf).contains("stream_ok"));
+    }
+
+    #[tokio::test]
+    async fn test_pull_file_head_returns_none_for_mtp() {
+        let mgr = DeviceManager::new(None);
+        let temp_dest = std::env::temp_dir().join(format!(
+            "cabledrive-mtp-head-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+        let res = mgr
+            .pull_file_head(
+                "SER_MTP",
+                TransportMode::Mtp,
+                "o123",
+                1024 * 1024,
+                &temp_dest,
+            )
+            .await;
+        assert_eq!(res, Ok(None));
+        assert!(!temp_dest.exists());
     }
 }

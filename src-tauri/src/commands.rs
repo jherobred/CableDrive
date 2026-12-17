@@ -6,7 +6,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::drive::{client, oauth};
 use crate::models::{
-    AppSettings, AuthStatus, Destination, DeviceInfo, MediaItem, MediaType, ResolvedFolder,
+    AppSettings, AuthStatus, Destination, DeviceInfo, MediaItem, ResolvedFolder,
     ScanProgressEvent, ToolStatus, TransferTask, UpdateInfo,
 };
 use crate::storage;
@@ -85,13 +85,9 @@ pub async fn get_preview_file(
     state: State<'_, AppState>,
     item: MediaItem,
 ) -> Result<String, String> {
-    if item.media_type != MediaType::Photo {
-        return Err("Full preview is only supported for photos.".to_string());
-    }
-
     let preview_path = state
         .thumb_engine
-        .pull_preview_photo(&state.device_manager, &item)
+        .pull_preview_media(&state.device_manager, &item)
         .await?;
     let filename = preview_path
         .file_name()
@@ -102,6 +98,30 @@ pub async fn get_preview_file(
     if parse_thumb_protocol_path(&format!("/{rel_path}")).is_none() {
         return Err(format!(
             "Preview format is not supported in the viewer: {filename}"
+        ));
+    }
+
+    Ok(thumb_url(&rel_path))
+}
+
+#[tauri::command]
+pub async fn transcode_preview_video(
+    state: State<'_, AppState>,
+    item: MediaItem,
+) -> Result<String, String> {
+    let preview_path = state
+        .thumb_engine
+        .transcode_video_preview(&state.device_manager, &item)
+        .await?;
+    let filename = preview_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Transcoded preview path has an invalid filename.".to_string())?;
+    let rel_path = format!("preview/{filename}");
+
+    if parse_thumb_protocol_path(&format!("/{rel_path}")).is_none() {
+        return Err(format!(
+            "Transcoded preview format is not supported in the viewer: {filename}"
         ));
     }
 

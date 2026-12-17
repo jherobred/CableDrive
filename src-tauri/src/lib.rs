@@ -9,6 +9,7 @@ pub mod tray;
 pub mod updater;
 
 use std::future::Future;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -78,7 +79,9 @@ fn is_lower_hex_64(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Strictly validates `thumb://` request paths, allowing only `<64hex>.jpg` or `preview/<64hex>.<safe_ext>`.
+const MAX_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Strictly validates `thumb://` request paths, allowing `<64hex>.jpg` or `preview/<64hex>[-compat].<safe_ext>`.
 pub fn parse_thumb_protocol_path(raw_path: &str) -> Option<ThumbTarget> {
     if raw_path.contains('\\')
         || raw_path.contains("..")
@@ -95,7 +98,8 @@ pub fn parse_thumb_protocol_path(raw_path: &str) -> Option<ThumbTarget> {
             return None;
         }
         let (stem, ext) = preview_file.split_once('.')?;
-        if !is_lower_hex_64(stem) {
+        let hex_stem = stem.strip_suffix("-compat").unwrap_or(stem);
+        if !is_lower_hex_64(hex_stem) {
             return None;
         }
         let content_type = match ext {
@@ -103,6 +107,15 @@ pub fn parse_thumb_protocol_path(raw_path: &str) -> Option<ThumbTarget> {
             "png" => "image/png",
             "webp" => "image/webp",
             "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            "avif" => "image/avif",
+            "mp4" | "m4v" => "video/mp4",
+            "mov" => "video/quicktime",
+            "webm" => "video/webm",
+            "mkv" => "video/x-matroska",
+            "3gp" | "3g2" => "video/3gpp",
+            "avi" => "video/x-msvideo",
+            "ts" | "mts" => "video/mp2t",
             _ => return None,
         };
         return Some(ThumbTarget::Preview {
@@ -118,6 +131,70 @@ pub fn parse_thumb_protocol_path(raw_path: &str) -> Option<ThumbTarget> {
     } else {
         None
     }
+}
+
+/// Parses an HTTP `Range: bytes=<start>-<end>` header into inclusive `(start, end)` bounds.
+pub fn parse_http_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let trimmed = header.trim();
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("bytes=") {
+        return None;
+    }
+    let spec = trimmed[6..].trim();
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if start_str.is_empty() {
+        if end_str.is_empty() {
+            return None;
+        }
+        let suffix_len: u64 = end_str.parse().ok()?;
+        if suffix_len == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix_len);
+        return Some((start, total_len - 1));
+    }
+
+    let start: u64 = start_str.parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+
+    let end = if end_str.is_empty() {
+        total_len - 1
+    } else {
+        let parsed_end: u64 = end_str.parse().ok()?;
+        if parsed_end < start {
+            return None;
+        }
+        parsed_end.min(total_len - 1)
+    };
+
+    Some((start, end))
+}
+
+fn is_bytes_range_header(header: &str) -> bool {
+    header
+        .trim()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bytes="))
+}
+
+fn is_open_ended_byte_range(header: &str) -> bool {
+    let trimmed = header.trim();
+    if !is_bytes_range_header(trimmed) {
+        return false;
+    }
+    let spec = trimmed[6..].trim();
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return false;
+    };
+    !start_str.trim().is_empty() && end_str.trim().is_empty()
 }
 
 pub fn thumb_url(relative_path: &str) -> String {
@@ -148,6 +225,50 @@ fn resolve_thumb_allow_origin(request_origin: Option<&str>) -> &'static str {
     }
 }
 
+fn build_thumb_response_with_range(
+    allow_origin: &str,
+    status: StatusCode,
+    content_type: Option<&str>,
+    cache_control: Option<&str>,
+    content_range: Option<&str>,
+    content_length: Option<u64>,
+    accept_ranges: bool,
+    body: Vec<u8>,
+) -> Response<Vec<u8>> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin)
+        .header(header::VARY, "Origin");
+    if status == StatusCode::NO_CONTENT {
+        builder = builder
+            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range");
+    }
+    if accept_ranges {
+        builder = builder
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                "Accept-Ranges, Content-Range, Content-Length",
+            );
+    }
+    if let Some(ct) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, ct);
+    }
+    if let Some(cc) = cache_control {
+        builder = builder.header(header::CACHE_CONTROL, cc);
+    }
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+    if let Some(len) = content_length {
+        builder = builder.header(header::CONTENT_LENGTH, len.to_string());
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
 fn build_thumb_response(
     allow_origin: &str,
     status: StatusCode,
@@ -155,19 +276,16 @@ fn build_thumb_response(
     cache_control: Option<&str>,
     body: Vec<u8>,
 ) -> Response<Vec<u8>> {
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin)
-        .header(header::VARY, "Origin");
-    if let Some(ct) = content_type {
-        builder = builder.header(header::CONTENT_TYPE, ct);
-    }
-    if let Some(cc) = cache_control {
-        builder = builder.header(header::CACHE_CONTROL, cc);
-    }
-    builder
-        .body(body)
-        .unwrap_or_else(|_| Response::new(Vec::new()))
+    build_thumb_response_with_range(
+        allow_origin,
+        status,
+        content_type,
+        cache_control,
+        None,
+        None,
+        false,
+        body,
+    )
 }
 
 fn handle_thumb_protocol<R: tauri::Runtime>(
@@ -223,23 +341,126 @@ fn handle_thumb_protocol<R: tauri::Runtime>(
         } => (cache_dir.join("preview").join(filename), content_type),
     };
 
-    match std::fs::read(&file_path) {
-        Ok(bytes) => {
-            let body = if request.method() == Method::HEAD {
+    serve_thumb_file_response(
+        allow_origin,
+        request.method(),
+        request
+            .headers()
+            .get(header::RANGE)
+            .and_then(|value| value.to_str().ok()),
+        &file_path,
+        content_type,
+    )
+}
+
+fn serve_thumb_file_response(
+    allow_origin: &str,
+    method: &Method,
+    range_header: Option<&str>,
+    file_path: &Path,
+    content_type: &str,
+) -> Response<Vec<u8>> {
+    let Ok(mut file) = std::fs::File::open(file_path) else {
+        return build_thumb_response(allow_origin, StatusCode::NOT_FOUND, None, None, Vec::new());
+    };
+    let Ok(meta) = file.metadata() else {
+        return build_thumb_response(allow_origin, StatusCode::NOT_FOUND, None, None, Vec::new());
+    };
+    if !meta.is_file() {
+        return build_thumb_response(allow_origin, StatusCode::NOT_FOUND, None, None, Vec::new());
+    }
+
+    let total_len = meta.len();
+    let is_head = *method == Method::HEAD;
+
+    if let Some(range_header) = range_header {
+        if is_bytes_range_header(range_header) {
+            let Some((start, mut end)) = parse_http_range(range_header, total_len) else {
+                let unsatisfiable = format!("bytes */{total_len}");
+                return build_thumb_response_with_range(
+                    allow_origin,
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    None,
+                    None,
+                    Some(&unsatisfiable),
+                    Some(0),
+                    true,
+                    Vec::new(),
+                );
+            };
+
+            if is_open_ended_byte_range(range_header) {
+                end = end.min(start.saturating_add(MAX_RANGE_CHUNK_BYTES - 1));
+            }
+            let slice_len = end - start + 1;
+            let content_range = format!("bytes {start}-{end}/{total_len}");
+
+            let body = if is_head {
                 Vec::new()
             } else {
-                bytes
+                if file.seek(SeekFrom::Start(start)).is_err() {
+                    return build_thumb_response(
+                        allow_origin,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        None,
+                        None,
+                        Vec::new(),
+                    );
+                }
+                let mut buf = Vec::with_capacity((slice_len as usize).min(64 * 1024));
+                if file.take(slice_len).read_to_end(&mut buf).is_err() {
+                    return build_thumb_response(
+                        allow_origin,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        None,
+                        None,
+                        Vec::new(),
+                    );
+                }
+                buf
             };
-            build_thumb_response(
+
+            let resp_len = if is_head { slice_len } else { body.len() as u64 };
+            return build_thumb_response_with_range(
                 allow_origin,
-                StatusCode::OK,
+                StatusCode::PARTIAL_CONTENT,
                 Some(content_type),
                 Some("public, max-age=31536000"),
+                Some(&content_range),
+                Some(resp_len),
+                true,
                 body,
-            )
+            );
         }
-        Err(_) => build_thumb_response(allow_origin, StatusCode::NOT_FOUND, None, None, Vec::new()),
     }
+
+    let body = if is_head {
+        Vec::new()
+    } else {
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return build_thumb_response(
+                allow_origin,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                None,
+                Vec::new(),
+            );
+        }
+        buf
+    };
+
+    let resp_len = if is_head { total_len } else { body.len() as u64 };
+    build_thumb_response_with_range(
+        allow_origin,
+        StatusCode::OK,
+        Some(content_type),
+        Some("public, max-age=31536000"),
+        None,
+        Some(resp_len),
+        true,
+        body,
+    )
 }
 
 pub fn has_quit_flag<I, S>(args: I) -> bool
@@ -383,6 +604,7 @@ pub fn run() {
             commands::scan_device_media,
             commands::request_thumbnail,
             commands::get_preview_file,
+            commands::transcode_preview_video,
             commands::get_auth_status,
             commands::import_oauth_client_json,
             commands::save_oauth_client_manual,
@@ -450,11 +672,54 @@ mod tests {
                 content_type: "image/webp",
             })
         );
+        assert_eq!(
+            parse_thumb_protocol_path(&format!("/preview/{valid_hex}.mp4")),
+            Some(ThumbTarget::Preview {
+                filename: format!("{valid_hex}.mp4"),
+                content_type: "video/mp4",
+            })
+        );
+        assert_eq!(
+            parse_thumb_protocol_path(&format!("/preview/{valid_hex}.mov")),
+            Some(ThumbTarget::Preview {
+                filename: format!("{valid_hex}.mov"),
+                content_type: "video/quicktime",
+            })
+        );
+        assert_eq!(
+            parse_thumb_protocol_path(&format!("/preview/{valid_hex}-compat.mp4")),
+            Some(ThumbTarget::Preview {
+                filename: format!("{valid_hex}-compat.mp4"),
+                content_type: "video/mp4",
+            })
+        );
+        assert_eq!(
+            parse_thumb_protocol_path(&format!("/preview/{valid_hex}.avif")),
+            Some(ThumbTarget::Preview {
+                filename: format!("{valid_hex}.avif"),
+                content_type: "image/avif",
+            })
+        );
+        assert_eq!(
+            parse_thumb_protocol_path(&format!("/preview/{valid_hex}.mkv")),
+            Some(ThumbTarget::Preview {
+                filename: format!("{valid_hex}.mkv"),
+                content_type: "video/x-matroska",
+            })
+        );
 
         assert_eq!(parse_thumb_protocol_path("/../secret.jpg"), None);
         assert_eq!(parse_thumb_protocol_path("/preview/../secret.png"), None);
         assert_eq!(
             parse_thumb_protocol_path(&format!("/preview/{valid_hex}.exe")),
+            None
+        );
+        assert_eq!(
+            parse_thumb_protocol_path(&format!("/preview/{valid_hex}-compat-compat.mp4")),
+            None
+        );
+        assert_eq!(
+            parse_thumb_protocol_path(&format!("/{valid_hex}-compat.jpg")),
             None
         );
         assert_eq!(
@@ -523,5 +788,119 @@ mod tests {
         assert!(!has_quit_flag(["CableDrive.exe"]));
         assert!(has_quit_flag(["CableDrive.exe", "--quit"]));
         assert!(!has_quit_flag(["CableDrive.exe", "--quit-later"]));
+    }
+
+    #[test]
+    fn test_parse_http_range_cases_and_bounds() {
+        assert_eq!(parse_http_range("bytes=0-", 10_000), Some((0, 9_999)));
+        assert_eq!(parse_http_range("bytes=0-1023", 10_000), Some((0, 1023)));
+        assert_eq!(parse_http_range("bytes=100-199", 10_000), Some((100, 199)));
+        assert_eq!(
+            parse_http_range("bytes=1024-2047", 10_000),
+            Some((1024, 2047))
+        );
+        assert_eq!(parse_http_range("bytes=-500", 10_000), Some((9_500, 9_999)));
+        assert_eq!(parse_http_range("bytes=-1024", 400), Some((0, 399)));
+        assert_eq!(parse_http_range("bytes=0-99999", 500), Some((0, 499)));
+        assert_eq!(parse_http_range("Bytes=5-10", 100), Some((5, 10)));
+
+        // Out-of-bounds and invalid cases
+        assert_eq!(parse_http_range("bytes=10000-", 10_000), None);
+        assert_eq!(parse_http_range("bytes=12000-13000", 10_000), None);
+        assert_eq!(parse_http_range("bytes=200-100", 10_000), None);
+        assert_eq!(parse_http_range("bytes=-0", 10_000), None);
+        assert_eq!(parse_http_range("bytes=-", 10_000), None);
+        assert_eq!(parse_http_range("bytes=0-", 0), None);
+        assert_eq!(parse_http_range("items=0-10", 10_000), None);
+    }
+
+    #[test]
+    fn test_serve_thumb_file_response_supports_206_range_4mib_cap_and_416() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("cabledrive-range-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let video_path = temp_dir.join("sample.mp4");
+
+        // 5 MiB deterministic payload
+        let total = 5 * 1024 * 1024usize;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&video_path, &payload).expect("write 5 MiB video");
+
+        // Full 200 OK
+        let full = serve_thumb_file_response(
+            "http://tauri.localhost",
+            &Method::GET,
+            None,
+            &video_path,
+            "video/mp4",
+        );
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(
+            full.headers()
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(full.body().len(), total);
+
+        // Open-ended range capped at 4 MiB
+        let open = serve_thumb_file_response(
+            "http://tauri.localhost",
+            &Method::GET,
+            Some("bytes=0-"),
+            &video_path,
+            "video/mp4",
+        );
+        assert_eq!(open.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            open.headers()
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(
+            open.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 0-4194303/5242880")
+        );
+        assert_eq!(open.body().len(), 4 * 1024 * 1024);
+        assert_eq!(open.body().as_slice(), &payload[..4 * 1024 * 1024]);
+
+        // Bounded mid-file slice
+        let mid = serve_thumb_file_response(
+            "http://tauri.localhost",
+            &Method::GET,
+            Some("bytes=100-199"),
+            &video_path,
+            "video/mp4",
+        );
+        assert_eq!(mid.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            mid.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 100-199/5242880")
+        );
+        assert_eq!(mid.body().as_slice(), &payload[100..200]);
+
+        // Out-of-bounds returns 416 Range Not Satisfiable
+        let oob = serve_thumb_file_response(
+            "http://tauri.localhost",
+            &Method::GET,
+            Some("bytes=5242880-"),
+            &video_path,
+            "video/mp4",
+        );
+        assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            oob.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes */5242880")
+        );
+        assert!(oob.body().is_empty());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

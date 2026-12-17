@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
 use crate::device::transport::{classify_media_extension, is_excluded_media_path, make_media_id};
 use crate::models::{DeviceConnectionState, DeviceInfo, MediaItem, MediaType, TransportMode};
 
@@ -637,6 +639,140 @@ pub async fn open_adb_file_stream(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to spawn adb exec-out stream for {device_path}: {e}"))
+}
+
+/// Pulls up to `max_bytes` from the head of a remote Android file into `dest_path` using `dd`.
+pub async fn pull_adb_file_head(
+    adb_path: &Path,
+    serial: &str,
+    device_path: &str,
+    max_bytes: u64,
+    dest_path: &Path,
+) -> Result<u64, String> {
+    const MIB: u64 = 1_048_576;
+
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+        }
+    }
+
+    if max_bytes == 0 {
+        tokio::fs::File::create(dest_path)
+            .await
+            .map_err(|e| format!("failed to create {}: {e}", dest_path.display()))?;
+        return Ok(0);
+    }
+
+    let max_mb = max_bytes.div_ceil(MIB).max(1);
+    let quoted_path = shell_single_quote(device_path);
+
+    let mut child = adb_command(adb_path)
+        .kill_on_drop(true)
+        .arg("-s")
+        .arg(serial)
+        .arg("exec-out")
+        .arg("dd")
+        .arg(format!("if={quoted_path}"))
+        .arg("bs=1048576")
+        .arg(format!("count={max_mb}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to spawn adb dd head pull for {device_path}: {e}"))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "adb dd child missing piped stdout".to_string())?;
+
+    let mut file = tokio::fs::File::create(dest_path)
+        .await
+        .map_err(|e| format!("failed to create {}: {e}", dest_path.display()))?;
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total_written: u64 = 0;
+    let mut reached_eof = false;
+
+    while total_written < max_bytes {
+        let remaining = (max_bytes - total_written) as usize;
+        let to_read = buf.len().min(remaining);
+        match stdout.read(&mut buf[..to_read]).await {
+            Ok(0) => {
+                reached_eof = true;
+                break;
+            }
+            Ok(n) => {
+                if let Err(e) = file.write_all(&buf[..n]).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(dest_path).await;
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(format!("failed to write {}: {e}", dest_path.display()));
+                }
+                total_written += n as u64;
+            }
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest_path).await;
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(format!("failed reading adb dd stream for {device_path}: {e}"));
+            }
+        }
+    }
+
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(dest_path).await;
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(format!("failed flushing {}: {e}", dest_path.display()));
+    }
+    drop(file);
+
+    if reached_eof {
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("failed waiting for adb dd process: {e}"))?;
+        if !status.success() {
+            let _ = tokio::fs::remove_file(dest_path).await;
+            return Err(format!(
+                "adb dd head pull failed for {device_path} (exit {status})"
+            ));
+        }
+    } else if max_bytes % MIB == 0 {
+        let mut probe = [0u8; 1];
+        match stdout.read(&mut probe).await {
+            Ok(0) => {
+                let status = child
+                    .wait()
+                    .await
+                    .map_err(|e| format!("failed waiting for adb dd process: {e}"))?;
+                if !status.success() {
+                    let _ = tokio::fs::remove_file(dest_path).await;
+                    return Err(format!(
+                        "adb dd head pull failed for {device_path} (exit {status})"
+                    ));
+                }
+            }
+            _ => {
+                drop(stdout);
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+        }
+    } else {
+        drop(stdout);
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+
+    Ok(total_written)
 }
 
 fn parse_first_mediastore_value(stdout: &str, key: &str) -> Option<String> {

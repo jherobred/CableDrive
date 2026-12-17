@@ -10,13 +10,22 @@ pub fn classify_media_extension(filename: &str) -> Option<(MediaType, &'static s
         "jpg" | "jpeg" => Some((MediaType::Photo, "image/jpeg")),
         "png" => Some((MediaType::Photo, "image/png")),
         "webp" => Some((MediaType::Photo, "image/webp")),
+        "gif" => Some((MediaType::Photo, "image/gif")),
+        "bmp" => Some((MediaType::Photo, "image/bmp")),
+        "tif" | "tiff" => Some((MediaType::Photo, "image/tiff")),
+        "avif" => Some((MediaType::Photo, "image/avif")),
         "heic" | "heif" => Some((MediaType::Photo, "image/heic")),
         "dng" => Some((MediaType::Photo, "image/x-adobe-dng")),
-        "mp4" => Some((MediaType::Video, "video/mp4")),
+        "arw" | "cr2" | "cr3" | "nef" | "orf" | "raf" | "rw2" | "raw" => {
+            Some((MediaType::Photo, "image/x-raw"))
+        }
+        "mp4" | "m4v" => Some((MediaType::Video, "video/mp4")),
         "mov" => Some((MediaType::Video, "video/quicktime")),
         "mkv" => Some((MediaType::Video, "video/x-matroska")),
         "webm" => Some((MediaType::Video, "video/webm")),
-        "3gp" => Some((MediaType::Video, "video/3gpp")),
+        "3gp" | "3g2" => Some((MediaType::Video, "video/3gpp")),
+        "avi" => Some((MediaType::Video, "video/x-msvideo")),
+        "ts" | "mts" => Some((MediaType::Video, "video/mp2t")),
         _ => None,
     }
 }
@@ -88,12 +97,75 @@ mod tests {
             Some((MediaType::Photo, "image/webp"))
         );
         assert_eq!(
+            classify_media_extension("loop.gif"),
+            Some((MediaType::Photo, "image/gif"))
+        );
+        assert_eq!(
+            classify_media_extension("bitmap.BMP"),
+            Some((MediaType::Photo, "image/bmp"))
+        );
+        assert_eq!(
+            classify_media_extension("scan.tif"),
+            Some((MediaType::Photo, "image/tiff"))
+        );
+        assert_eq!(
+            classify_media_extension("scan.TIFF"),
+            Some((MediaType::Photo, "image/tiff"))
+        );
+        assert_eq!(
+            classify_media_extension("hdr.avif"),
+            Some((MediaType::Photo, "image/avif"))
+        );
+        assert_eq!(
+            classify_media_extension("burst.heif"),
+            Some((MediaType::Photo, "image/heic"))
+        );
+        for raw_name in [
+            "shot.arw",
+            "shot.CR2",
+            "shot.cr3",
+            "shot.nef",
+            "shot.orf",
+            "shot.raf",
+            "shot.rw2",
+            "shot.raw",
+        ] {
+            assert_eq!(
+                classify_media_extension(raw_name),
+                Some((MediaType::Photo, "image/x-raw"))
+            );
+        }
+        assert_eq!(
+            classify_media_extension("apple.m4v"),
+            Some((MediaType::Video, "video/mp4"))
+        );
+        assert_eq!(
             classify_media_extension("movie.MKV"),
             Some((MediaType::Video, "video/x-matroska"))
         );
         assert_eq!(
+            classify_media_extension("web.WEBM"),
+            Some((MediaType::Video, "video/webm"))
+        );
+        assert_eq!(
             classify_media_extension("clip.3GP"),
             Some((MediaType::Video, "video/3gpp"))
+        );
+        assert_eq!(
+            classify_media_extension("clip.3g2"),
+            Some((MediaType::Video, "video/3gpp"))
+        );
+        assert_eq!(
+            classify_media_extension("legacy.avi"),
+            Some((MediaType::Video, "video/x-msvideo"))
+        );
+        assert_eq!(
+            classify_media_extension("cam.mts"),
+            Some((MediaType::Video, "video/mp2t"))
+        );
+        assert_eq!(
+            classify_media_extension("stream.ts"),
+            Some((MediaType::Video, "video/mp2t"))
         );
         assert_eq!(classify_media_extension("dir.jpg/noext"), None);
 
